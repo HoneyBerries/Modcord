@@ -30,7 +30,7 @@ USER modcord
 # seeded from the defaults bundled in the JAR on first start.
 VOLUME ["/modcord/config"]
 
-# Same GC/heap settings as start.sh. Override with -e JAVA_OPTS=...
+# Default GC/heap settings. Override with -e JAVA_OPTS=...
 ENV JAVA_OPTS="-Xms512m -Xmx512m -XX:+UseG1GC -XX:MaxGCPauseMillis=200 -XX:+ParallelRefProcEnabled -Dfile.encoding=UTF-8"
 
 # Secrets (DISCORD_BOT_TOKEN, OPENAI_API_KEY, POSTGRES_DB_PASSWORD) are NOT baked in;

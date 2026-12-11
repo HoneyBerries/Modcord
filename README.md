@@ -31,14 +31,14 @@ An AI-powered Discord moderation bot. Instead of matching keywords, Modcord send
 1. A message arrives and is queued per guild for a short delay (30s by default) so nearby messages are batched.
 2. The bot fetches recent history from the channel and loads the guild's rules and channel guidelines from the database.
 3. The batch and rules are sent to the configured LLM, which returns structured JSON.
-4. The response is parsed into actions (warn, delete, timeout, kick, ban). The user is notified and a summary is posted to the audit log channel.
-5. The action is recorded in the database for auditing and appeals.
+4. The response is parsed into actions (warn, delete, timeout, kick, ban). Each is recorded in the database for auditing and appeals.
+5. For each action the user is sent a DM, flagged messages are deleted, the action is applied, and a summary is posted to the audit log channel.
 
-If nothing is wrong, the message is left alone. The last success/failure time is shown in `/status`.
+If nothing is wrong, the message is left alone. Messages from bots, webhooks and excluded users, roles or channels are never queued. The last AI call's success/failure time is shown in `/status health`.
 
 ## Quick start
 
-You need Java 25+, PostgreSQL 14+, a [Discord bot token](https://discord.com/developers/applications), and an OpenAI API key or an Ollama instance.
+You need Java 25+, PostgreSQL (CI and `docker-compose.yml` use 18), a [Discord bot token](https://discord.com/developers/applications), and an OpenAI API key or an Ollama instance.
 
 ```bash
 git clone https://github.com/HoneyBerries/Modcord.git
@@ -54,13 +54,21 @@ OPENAI_API_KEY=your_openai_api_key
 POSTGRES_DB_PASSWORD=your_database_password
 ```
 
-Review [`config/app_config.yml`](config/app_config.yml) (database, AI endpoint and model, timing, default rules) and [`config/system_prompt.md`](config/system_prompt.md), then:
+`config/` is git-ignored. On first start the bot creates `config/app_config.yml` and `config/system_prompt.md` from the defaults bundled in the JAR (the tracked copies are in `src/main/resources/`). Review them before going live, in particular:
+
+- `database.url` and `database.username`: the bundled default points at the maintainer's Azure Postgres, so change it to your own database.
+- `ai_settings.base_url` and `ai_settings.model_name`: the LLM endpoint and model.
+- `OPENAI_API_KEY` is always required, even for endpoints that ignore it (for Ollama, set any placeholder value). The endpoint itself is set in `ai_settings.base_url`, not in `.env`.
+
+Then:
 
 ```bash
-./gradlew run        # run the bot
+./gradlew run        # run the bot (DEBUG logging)
 ./gradlew assemble   # build build/libs/modcord-all.jar
-./gradlew runTest    # start and auto-shut down after 5s
+./gradlew runTest    # boot the whole bot against a throwaway Postgres (needs Docker), shut down after 5s
 ```
+
+Database migrations (Liquibase) run automatically on startup.
 
 ## Running with Docker
 
@@ -75,7 +83,7 @@ docker compose logs -f modcord
 - **Secrets** are passed to the container as environment variables from your `.env` (`env_file`). The file is never copied into the image.
 - **Config** lives in the `modcord_config` volume (mounted at `/modcord/config`). On first start the default `app_config.yml` and `system_prompt.md` are copied into it; after that the volume's copy is used. Logs live in `modcord_logs`.
 - **Database:** Compose overrides the database URL with `-Ddb.url` / `-Ddb.username` (via `JAVA_OPTS`) so the bot talks to the bundled Postgres. Migrations run automatically on startup.
-- **JVM flags** default to the ones in `start.sh`; override them with the `JAVA_OPTS` environment variable.
+- **JVM flags** default to the `JAVA_OPTS` set in the `Dockerfile` (512 MB heap, G1GC); override them with the `JAVA_OPTS` environment variable.
 
 Edit config by copying it out and back in, then restart:
 
@@ -97,6 +105,8 @@ docker run -d --name modcord --env-file .env -v modcord_config:/modcord/config m
 
 ## Commands
 
+Most commands require **Manage Server** (`/preferences`, `/setup`, `/exclude`, `/debug`) or **Administrator** (`/action`, `/rollback`, and the admin parts of `/appeal`). `/mod` needs Moderate Members, Kick Members, Ban Members or Administrator. `/shutdown` is limited to the bot operator.
+
 **`/preferences`** configures the bot for your server:
 - `ai`: enable or disable AI moderation
 - `rules_channel`, `audit_channel`: where rules are read from and actions are logged
@@ -108,22 +118,29 @@ docker run -d --name modcord --env-file .env -v modcord_config:/modcord/config m
 
 **`/mod`** takes manual action: `warn`, `timeout` (1-40,320 minutes), `kick`, `ban` (1-365 days), `unban`.
 
-**Others:** `/status` (health, ping, uptime), `/exclude` (exempt users, roles, or channels), `/rollback` (undo actions), `/appeal` (appeal or review decisions), `/shutdown`.
+**`/action`** browses stored moderation actions (`list`, `user`, `get`). **`/rollback action`** reverses an action by ID. **`/appeal`** lets users `submit` an appeal (works in DMs); admins can `list`, `user`, `get` and `close` appeals.
+
+**`/exclude`** (`add`, `remove`, `list`) exempts users, roles, or channels from moderation.
+
+**Others:** `/status` (`health`, `ping`, `uptime`, `guilds`), `/setup` (checks permissions, channels and role order), `/help`, `/faq`, `/debug` (`refresh-rules`, `show-rules`, `purge`), `/shutdown`.
 
 ## Configuration
 
-`config/app_config.yml` holds the database connection, cache refresh times, moderation timing, retention windows, and AI settings. The database password comes from `POSTGRES_DB_PASSWORD`.
+`config/app_config.yml` holds the database connection, cache refresh times, moderation timing, retention windows, AI settings, and fallback rules/guidelines for servers that set none. The database password comes from `POSTGRES_DB_PASSWORD`. Set the log level with `-DLOG_LEVEL=INFO|DEBUG|WARN|ERROR` (default INFO).
 
 ```yaml
 moderation:
-  moderation_queue_duration: 30     # seconds before a batch is processed
+  queue_duration: 30                # seconds before a batch is processed
   num_history_context_messages: 50
   history_context_max_age: 86400    # seconds
+  past_actions_lookback: 2592000    # seconds of a user's past actions shown to the AI (30 days)
+  # Optional: max_queue_size_per_guild (default 1000), discord_request_timeout (seconds, default 30)
 
 ai_settings:
   base_url: "https://your-api-endpoint/v1"
   model_name: "your-model-name"
   api_request_timeout: 300          # seconds
+  reasoning_effort: "high"          # sent as reasoning.effort; blank = omit
 ```
 
 `config/system_prompt.md` is the system prompt that guides the LLM's decisions. Edit it to fit your community.
@@ -131,7 +148,7 @@ ai_settings:
 ## Testing
 
 ```bash
-./gradlew test              # unit tests, no network
+./gradlew test              # unit tests, no network or Docker
 ./gradlew integrationTest   # needs Docker for a Testcontainers Postgres
 ```
 
@@ -145,7 +162,9 @@ This describes what the code does. It is not a privacy policy or terms of servic
 
 **Not stored:** message content. Messages are held in memory only while a batch is processed. The old `ai_log` table, which held AI conversations, was dropped in migration `changelog-v23.sql`.
 
-**Sent to your LLM provider:** the batch's message text, images, usernames, user IDs, roles, and your guild's rules, sent to the endpoint in `ai_settings.base_url`. That provider's terms govern what happens to it. Pick one that fits your needs, or self-host a model.
+**Sent to your LLM provider:** the batch's message text, images, usernames, user IDs, roles, join dates, each user's recent moderation actions and reasons, and your guild's rules and channel guidelines, sent to the endpoint in `ai_settings.base_url`. That provider's terms govern what happens to it. Pick one that fits your needs, or self-host a model.
+
+**Leaving a guild:** when the bot is removed from a server, all of that server's stored data is deleted.
 
 **Retention:** a daily task enforces the `retention` settings in `config/app_config.yml`.
 
