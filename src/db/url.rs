@@ -17,8 +17,12 @@ pub(crate) fn validate_url(url: &str) -> Result<()> {
     translate(url).map(drop)
 }
 
-/// Returns the URL in the form sqlx reads. Only the JDBC spellings that would otherwise change what
-/// the URL means are rewritten: sqlx warns about and ignores parameters it does not know.
+/// Settings of the Java driver that the bot's own time limits replace.
+const JDBC_ONLY: [&str; 3] = ["connectTimeout", "socketTimeout", "tcpKeepAlive"];
+
+/// Returns the URL in the form sqlx reads. JDBC spellings that would otherwise change what the URL
+/// means are rewritten, and those in [`JDBC_ONLY`] dropped: sqlx warns about parameters it does not
+/// know, and these are in the configuration every existing server has.
 fn translate(configured: &str) -> Result<Url> {
     let configured = configured.trim();
     let url = configured.strip_prefix("jdbc:").unwrap_or(configured);
@@ -29,7 +33,12 @@ fn translate(configured: &str) -> Result<Url> {
     );
     let mut url = Url::parse(url).context("database URL is not a valid URL")?;
 
-    let parameters: Vec<(String, String)> = url.query_pairs().into_owned().collect();
+    let parameters: Vec<(String, String)> = url
+        .query_pairs()
+        .into_owned()
+        .filter(|(key, _)| !JDBC_ONLY.contains(&key.as_str()))
+        .collect();
+    url.set_query(None);
     if parameters.is_empty() {
         return Ok(url);
     }
@@ -37,7 +46,6 @@ fn translate(configured: &str) -> Result<Url> {
         .iter()
         .any(|(key, _)| key == "sslmode" || key == "ssl-mode");
     url.query_pairs_mut()
-        .clear()
         .extend_pairs(parameters.into_iter().map(|(key, value)| match &*key {
             "currentSchema" => ("options[search_path]".to_owned(), value),
             // The JDBC driver reads `ssl=true` as full verification; don't quietly weaken it.
@@ -68,6 +76,19 @@ mod tests {
         assert_eq!(options.get_port(), 6543);
         assert_eq!(options.get_database(), Some("postgres"));
         assert_eq!(options.get_username(), "admin@server");
+    }
+
+    #[test]
+    fn parameters_only_the_java_driver_knows_are_dropped() {
+        let url =
+            translate("jdbc:postgresql://h/d?connectTimeout=5&socketTimeout=30&tcpKeepAlive=true")
+                .unwrap();
+        assert_eq!(url.as_str(), "postgresql://h/d");
+
+        let url =
+            translate("jdbc:postgresql://h/d?socketTimeout=30&sslmode=require&connectTimeout=5")
+                .unwrap();
+        assert_eq!(url.query(), Some("sslmode=require"));
     }
 
     #[test]

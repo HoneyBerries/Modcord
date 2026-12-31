@@ -1,0 +1,557 @@
+//! Reading a Discord message the way a person in the channel sees it.
+
+use std::num::NonZeroU64;
+use std::sync::LazyLock;
+
+use regex::{Captures, Regex};
+use serenity::model::channel::{
+    Attachment, Embed, Message, MessageFlags, MessageReferenceKind, MessageType,
+};
+use serenity::model::guild::Guild;
+use serenity::model::id::{ChannelId, RoleId, UserId};
+use serenity::model::user::User;
+
+use crate::ai::{ChatMessage, Image, RepliedTo, Reply};
+
+const REPLY_PREVIEW_CHARS: usize = 200;
+const IMAGE_EXTENSIONS: [&str; 8] = ["jpg", "jpeg", "png", "gif", "webp", "tiff", "svg", "apng"];
+
+static MARKUP: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        "<(?:@!?(?<user>[0-9]+)",
+        "|@&(?<role>[0-9]+)",
+        "|#(?<channel>[0-9]+)",
+        "|a?:(?<emoji>[A-Za-z0-9_]+):[0-9]+)>",
+    ))
+    .expect("the pattern is valid")
+});
+
+/// The names behind the ids in a message. An id that is not known is left as written.
+pub trait Names {
+    /// The name a member of the server is shown under.
+    fn member(&self, id: UserId) -> Option<String>;
+    fn role(&self, id: RoleId) -> Option<String>;
+    fn channel(&self, id: ChannelId) -> Option<String>;
+}
+
+impl Names for Guild {
+    fn member(&self, id: UserId) -> Option<String> {
+        self.members
+            .get(&id)
+            .map(|member| member.display_name().to_owned())
+    }
+
+    fn role(&self, id: RoleId) -> Option<String> {
+        self.roles.get(&id).map(|role| role.name.clone())
+    }
+
+    fn channel(&self, id: ChannelId) -> Option<String> {
+        self.channels
+            .get(&id)
+            .or_else(|| self.threads.iter().find(|thread| thread.id == id))
+            .map(|channel| channel.name.clone())
+    }
+}
+
+/// A server that may not be cached.
+impl<N: Names> Names for Option<&N> {
+    fn member(&self, id: UserId) -> Option<String> {
+        self.and_then(|names| names.member(id))
+    }
+
+    fn role(&self, id: RoleId) -> Option<String> {
+        self.and_then(|names| names.role(id))
+    }
+
+    fn channel(&self, id: ChannelId) -> Option<String> {
+        self.and_then(|names| names.channel(id))
+    }
+}
+
+/// Whether a message is part of the conversation, and so may be shown to the model as context.
+pub fn is_conversation(message: &Message) -> bool {
+    let empty = message.content.trim().is_empty()
+        && message.attachments.is_empty()
+        && message.embeds.is_empty();
+    !(empty
+        || message.author.system
+        || message.webhook_id.is_some()
+        || has_flag(message, MessageFlags::IS_VOICE_MESSAGE))
+}
+
+/// Whether a message is to be moderated. The caller has to know it is from a server: Discord only
+/// says so on messages that arrive over the gateway, not on fetched ones.
+pub fn is_moderatable(message: &Message) -> bool {
+    is_conversation(message)
+        && !message.author.bot
+        && !has_flag(message, MessageFlags::EPHEMERAL)
+        && matches!(
+            message.kind,
+            MessageType::Regular | MessageType::InlineReply
+        )
+}
+
+fn has_flag(message: &Message, flag: MessageFlags) -> bool {
+    message.flags.is_some_and(|flags| flags.contains(flag))
+}
+
+pub fn chat_message(message: &Message, names: &impl Names) -> ChatMessage {
+    // Embeds take the place of the text: they are what a reader mostly sees.
+    let content = if message.embeds.is_empty() {
+        display_text(&message.content, &message.mentions, names)
+    } else {
+        flatten(&message.embeds)
+    };
+    ChatMessage {
+        id: message.id,
+        channel_id: message.channel_id,
+        author_id: message.author.id,
+        author_name: author_name(message, names),
+        sent_at: *message.timestamp,
+        content,
+        images: message
+            .attachments
+            .iter()
+            .filter(|attachment| is_image(attachment))
+            .map(|attachment| Image {
+                id: attachment.id,
+                url: attachment.url.clone(),
+            })
+            .collect(),
+        reply_to: reply(message, names),
+    }
+}
+
+fn author_name(message: &Message, names: &impl Names) -> String {
+    match &message.member {
+        // What arrived with the message is at least as new as anything cached.
+        Some(member) => member
+            .nick
+            .clone()
+            .unwrap_or_else(|| message.author.display_name().to_owned()),
+        None => member_or_user_name(&message.author, names),
+    }
+}
+
+fn member_or_user_name(user: &User, names: &impl Names) -> String {
+    names
+        .member(user.id)
+        .unwrap_or_else(|| user.display_name().to_owned())
+}
+
+/// `text` with mentions and custom emoji written as Discord's client shows them.
+fn display_text(text: &str, mentioned: &[User], names: &impl Names) -> String {
+    let user_name = |id: UserId| {
+        names.member(id).or_else(|| {
+            let user = mentioned.iter().find(|user| user.id == id)?;
+            let nick = user
+                .member
+                .as_ref()
+                .and_then(|member| member.nick.as_deref());
+            Some(nick.unwrap_or_else(|| user.display_name()).to_owned())
+        })
+    };
+    MARKUP
+        .replace_all(text, |markup: &Captures| {
+            let id = |group| markup.name(group)?.as_str().parse::<NonZeroU64>().ok();
+            let shown = if let Some(emoji) = markup.name("emoji") {
+                Some(format!(":{}:", emoji.as_str()))
+            } else if let Some(user) = id("user") {
+                user_name(user.into()).map(|name| format!("@{name}"))
+            } else if let Some(role) = id("role") {
+                names.role(role.into()).map(|name| format!("@{name}"))
+            } else {
+                id("channel")
+                    .and_then(|channel| names.channel(channel.into()))
+                    .map(|name| format!("#{name}"))
+            };
+            shown.unwrap_or_else(|| markup[0].to_owned())
+        })
+        .into_owned()
+}
+
+fn flatten(embeds: &[Embed]) -> String {
+    let mut text = String::new();
+    let mut line = |parts: &[&str]| {
+        text.extend(parts.iter().copied());
+        text.push('\n');
+    };
+    for embed in embeds {
+        if let Some(title) = &embed.title {
+            line(&["**", title, "**"]);
+        }
+        if let Some(description) = &embed.description {
+            line(&[description]);
+        }
+        if let Some(author) = &embed.author {
+            line(&["Author: ", &author.name]);
+        }
+        if let Some(footer) = &embed.footer {
+            line(&["Footer: ", &footer.text]);
+        }
+        for field in &embed.fields {
+            line(&[&field.name, ": ", &field.value]);
+        }
+        if let Some(url) = &embed.url {
+            line(&["URL: ", url]);
+        }
+        line(&["\n-----------\n"]);
+    }
+    text.trim_matches(|c| c <= ' ').to_owned()
+}
+
+fn is_image(attachment: &Attachment) -> bool {
+    // Discord only reports dimensions for files it could read as media.
+    attachment.width.is_some()
+        && attachment
+            .filename
+            .rsplit_once('.')
+            .is_some_and(|(_, extension)| {
+                IMAGE_EXTENSIONS
+                    .iter()
+                    .any(|known| known.eq_ignore_ascii_case(extension))
+            })
+}
+
+fn reply(message: &Message, names: &impl Names) -> Option<Reply> {
+    let reference = message.message_reference.as_ref()?;
+    // Forwards and system notices carry a reference too.
+    if message.kind != MessageType::InlineReply || reference.kind != MessageReferenceKind::Default {
+        return None;
+    }
+    Some(Reply {
+        message_id: reference.message_id?,
+        original: message
+            .referenced_message
+            .as_deref()
+            .map(|original| RepliedTo {
+                author_id: original.author.id,
+                author_name: member_or_user_name(&original.author, names),
+                preview: preview(display_text(&original.content, &original.mentions, names)),
+            }),
+    })
+}
+
+fn preview(mut text: String) -> String {
+    if let Some((end, _)) = text.char_indices().nth(REPLY_PREVIEW_CHARS) {
+        text.truncate(end);
+        text.push('…');
+    }
+    text
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use serde_json::{Value, json};
+    use serenity::model::channel::GuildChannel;
+    use serenity::model::guild::{Member, Role};
+    use serenity::model::id::{AttachmentId, MessageId};
+
+    use super::*;
+
+    #[derive(Default)]
+    struct Server {
+        members: HashMap<u64, &'static str>,
+        roles: HashMap<u64, &'static str>,
+        channels: HashMap<u64, &'static str>,
+    }
+
+    impl Names for Server {
+        fn member(&self, id: UserId) -> Option<String> {
+            self.members.get(&id.get()).map(|&name| name.to_owned())
+        }
+
+        fn role(&self, id: RoleId) -> Option<String> {
+            self.roles.get(&id.get()).map(|&name| name.to_owned())
+        }
+
+        fn channel(&self, id: ChannelId) -> Option<String> {
+            self.channels.get(&id.get()).map(|&name| name.to_owned())
+        }
+    }
+
+    fn server() -> Server {
+        Server {
+            members: HashMap::from([(10, "Cached Nick")]),
+            roles: HashMap::from([(20, "Helpers")]),
+            channels: HashMap::from([(30, "general")]),
+        }
+    }
+
+    fn user(id: u64, username: &str, global_name: Option<&str>) -> Value {
+        json!({
+            "id": id.to_string(), "username": username, "global_name": global_name,
+            "discriminator": "0", "avatar": null,
+        })
+    }
+
+    /// A gateway message as Discord sends it, with the given fields replaced.
+    fn payload(changes: Value) -> Value {
+        let mut message = json!({
+            "id": "100", "channel_id": "30", "guild_id": "1", "type": 0,
+            "author": user(5, "alice_01", Some("Alice")),
+            "content": "hello", "timestamp": "2026-09-24T12:05:00.250Z",
+            "edited_timestamp": null, "tts": false, "mention_everyone": false,
+            "mentions": [], "mention_roles": [], "attachments": [], "embeds": [], "pinned": false,
+        });
+        let fields = message.as_object_mut().unwrap();
+        fields.extend(changes.as_object().unwrap().clone());
+        message
+    }
+
+    fn message(changes: Value) -> Message {
+        serde_json::from_value(payload(changes)).unwrap()
+    }
+
+    fn read(changes: Value) -> ChatMessage {
+        chat_message(&message(changes), &server())
+    }
+
+    fn content(text: &str) -> String {
+        read(json!({"content": text})).content
+    }
+
+    #[test]
+    fn a_plain_message_keeps_its_identity() {
+        let read = read(json!({}));
+        assert_eq!(read.id, MessageId::new(100));
+        assert_eq!(read.channel_id, ChannelId::new(30));
+        assert_eq!(read.author_id, UserId::new(5));
+        assert_eq!(read.sent_at.to_rfc3339(), "2026-09-24T12:05:00.250+00:00");
+        assert_eq!(read.content, "hello");
+        assert!(read.images.is_empty() && read.reply_to.is_none());
+    }
+
+    #[test]
+    fn mentions_and_emoji_are_written_as_the_client_shows_them() {
+        assert_eq!(
+            content("<@10> and <@!10>: <@&20> see <#30> <:blob_1:40> <a:party:41>"),
+            "@Cached Nick and @Cached Nick: @Helpers see #general :blob_1: :party:"
+        );
+    }
+
+    #[test]
+    fn mentioned_users_who_are_not_cached_are_named_from_the_message() {
+        let mut with_nick = user(11, "bob_02", Some("Bob"));
+        with_nick["member"] = json!({"nick": "Bobby", "roles": [], "deaf": false, "mute": false});
+        let read = read(json!({
+            "content": "<@11> <@12> <@13>",
+            "mentions": [with_nick, user(12, "carol", Some("Carol C")), user(13, "dave", None)],
+        }));
+        assert_eq!(read.content, "@Bobby @Carol C @dave");
+    }
+
+    #[test]
+    fn unknown_ids_and_other_markup_stay_as_written() {
+        let text = "<@99> <@&99> <#99> @everyone <t:1700000000:R> </help:50> <@abc> <#0> \
+                    <@99999999999999999999> <:no emoji:1> a < b > c";
+        assert_eq!(content(text), text);
+    }
+
+    #[test]
+    fn replaced_names_are_not_interpreted_again() {
+        let mut server = server();
+        server.roles.insert(21, "<#30>");
+        let read = chat_message(&message(json!({"content": "<@&21>"})), &server);
+        assert_eq!(read.content, "@<#30>");
+    }
+
+    #[test]
+    fn the_author_is_named_as_the_server_shows_them() {
+        let member = |nick: Option<&str>| json!({"member": {"nick": nick, "roles": [], "deaf": false, "mute": false}});
+        assert_eq!(read(member(Some("Ally"))).author_name, "Ally");
+        assert_eq!(read(member(None)).author_name, "Alice");
+        assert_eq!(read(json!({})).author_name, "Alice");
+        // Messages from the history carry no member data.
+        let cached = read(json!({"author": user(10, "erin", None)}));
+        assert_eq!(cached.author_name, "Cached Nick");
+    }
+
+    #[test]
+    fn nothing_is_replaced_without_a_cached_server() {
+        let missing: Option<&Server> = None;
+        let read = chat_message(&message(json!({"content": "<@&20>"})), &missing);
+        assert_eq!(read.content, "<@&20>");
+        assert_eq!(Some(&server()).role(RoleId::new(20)).unwrap(), "Helpers");
+    }
+
+    #[test]
+    fn a_cached_server_knows_members_roles_channels_and_threads() {
+        let mut member = Member::default();
+        member.nick = Some("Nick".into());
+        let mut role = Role::default();
+        role.name = "Helpers".into();
+        let mut channel = GuildChannel::default();
+        channel.name = "general".into();
+        let mut thread = GuildChannel::default();
+        thread.id = ChannelId::new(31);
+        thread.name = "a thread".into();
+        let mut guild = Guild::default();
+        guild.members.insert(UserId::new(10), member);
+        guild.roles.insert(RoleId::new(20), role);
+        guild.channels.insert(ChannelId::new(30), channel);
+        guild.threads.push(thread);
+
+        let message = message(json!({"content": "<@10> <@&20> <#30> <#31> <#32>"}));
+        assert_eq!(
+            chat_message(&message, &guild).content,
+            "@Nick @Helpers #general #a thread <#32>"
+        );
+    }
+
+    #[test]
+    fn embeds_replace_the_text() {
+        let read = read(json!({
+            "content": "look <@10>",
+            "embeds": [
+                {
+                    "title": "Title", "description": "Body <@10>",
+                    "author": {"name": "Writer"}, "footer": {"text": "Small print"},
+                    "fields": [
+                        {"name": "One", "value": "1", "inline": false},
+                        {"name": "Two", "value": "2", "inline": true},
+                    ],
+                    "url": "https://example.com/a",
+                },
+                {"description": "Second"},
+            ],
+        }));
+        assert_eq!(
+            read.content,
+            "**Title**\nBody <@10>\nAuthor: Writer\nFooter: Small print\nOne: 1\nTwo: 2\n\
+             URL: https://example.com/a\n\n-----------\n\nSecond\n\n-----------"
+        );
+    }
+
+    fn attachment(id: u64, filename: &str, width: Option<u32>) -> Value {
+        json!({
+            "id": id.to_string(), "filename": filename, "size": 1, "width": width,
+            "height": width, "url": format!("https://cdn.example/{id}/{filename}"),
+            "proxy_url": "https://proxy.example/x",
+        })
+    }
+
+    #[test]
+    fn only_images_are_attached() {
+        let read = read(json!({"attachments": [
+            attachment(1, "photo.JPG", Some(10)),
+            attachment(2, "clip.mp4", Some(10)),
+            attachment(3, "unreadable.png", None),
+            attachment(4, "png", Some(10)),
+            attachment(5, "a.b.webp", Some(10)),
+        ]}));
+        let images: Vec<_> = read.images.iter().map(|image| image.id).collect();
+        assert_eq!(images, [AttachmentId::new(1), AttachmentId::new(5)]);
+        assert_eq!(read.images[0].url, "https://cdn.example/1/photo.JPG");
+    }
+
+    fn reply_to(referenced: Value) -> Value {
+        json!({
+            "type": 19,
+            "message_reference": {"message_id": "90", "channel_id": "30"},
+            "referenced_message": referenced,
+        })
+    }
+
+    #[test]
+    fn replies_carry_a_preview_of_the_original() {
+        let original = payload(json!({
+            "id": "90", "author": user(10, "erin", None), "content": "ping <@&20>",
+            "embeds": [{"description": "not part of the preview"}],
+        }));
+        let reply = read(reply_to(original)).reply_to.unwrap();
+        assert_eq!(reply.message_id, MessageId::new(90));
+        assert_eq!(
+            reply.original,
+            Some(RepliedTo {
+                author_id: UserId::new(10),
+                author_name: "Cached Nick".into(),
+                preview: "ping @Helpers".into(),
+            })
+        );
+    }
+
+    #[test]
+    fn long_previews_are_cut_between_characters() {
+        let preview_of = |text: String| {
+            let original = payload(json!({"content": text}));
+            read(reply_to(original))
+                .reply_to
+                .unwrap()
+                .original
+                .unwrap()
+                .preview
+        };
+        assert_eq!(preview_of("é".repeat(200)), "é".repeat(200));
+        assert_eq!(preview_of("😀".repeat(201)), "😀".repeat(200) + "…");
+    }
+
+    #[test]
+    fn a_reply_to_a_deleted_message_keeps_only_its_id() {
+        let reply = read(reply_to(Value::Null)).reply_to.unwrap();
+        assert_eq!(reply.message_id, MessageId::new(90));
+        assert_eq!(reply.original, None);
+    }
+
+    #[test]
+    fn forwards_and_other_references_are_not_replies() {
+        let reference = json!({"message_id": "90", "channel_id": "30"});
+        let forward = json!({"type": 1, "message_id": "90", "channel_id": "30"});
+        for changes in [
+            json!({"type": 6, "message_reference": reference}),
+            json!({"type": 19, "message_reference": forward}),
+            json!({"type": 19}),
+        ] {
+            assert!(read(changes.clone()).reply_to.is_none(), "{changes}");
+        }
+    }
+
+    #[test]
+    fn people_talking_are_moderated() {
+        for changes in [
+            json!({}),
+            json!({"type": 19}),
+            // A message fetched over REST names no server.
+            json!({"guild_id": null}),
+            json!({"content": "", "attachments": [attachment(1, "setup.exe", None)]}),
+            json!({"content": "", "embeds": [{"title": "t"}]}),
+        ] {
+            let message = message(changes.clone());
+            assert!(is_conversation(&message), "{changes}");
+            assert!(is_moderatable(&message), "{changes}");
+        }
+    }
+
+    #[test]
+    fn bots_are_context_but_are_not_moderated() {
+        let mut bot = user(7, "helper", None);
+        bot["bot"] = json!(true);
+        for changes in [
+            json!({"author": bot}),
+            json!({"type": 7}),
+            json!({"flags": 64}),
+        ] {
+            let message = message(changes.clone());
+            assert!(is_conversation(&message), "{changes}");
+            assert!(!is_moderatable(&message), "{changes}");
+        }
+    }
+
+    #[test]
+    fn system_webhook_voice_and_empty_messages_are_ignored() {
+        let mut system = user(7, "discord", None);
+        system["system"] = json!(true);
+        for changes in [
+            json!({"author": system}),
+            json!({"webhook_id": "8"}),
+            json!({"flags": 8192}),
+            json!({"content": " \n "}),
+        ] {
+            let message = message(changes.clone());
+            assert!(!is_conversation(&message), "{changes}");
+            assert!(!is_moderatable(&message), "{changes}");
+        }
+    }
+}
