@@ -13,7 +13,11 @@ chrono = "0.4"
 thiserror = "2"
 tracing = "0.1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+# Only the parts of the SDK we call: the Responses API, pluggable HTTP (to switch off retries) and
+# "bring your own types" (to send a custom reasoning effort string). 
+async-openai = { version = "0.43", default-features = false, features = ["rustls", "responses", "middleware", "byot"] }
+# must be the same major version async-openai uses, so we can hand it our client
+reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
 sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "postgres", "macros"] }
 poise = { version = "0.7", optional = true }
 

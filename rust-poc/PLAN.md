@@ -12,18 +12,18 @@ Seven Java files (~856 code lines, ~12% of the codebase's 7.3k) were ported, cov
 | `action.rs` | `ActionType`, `ActionData`, `ActionDataBuilder`, `MessageDeletion` | 122 → 41 (builder disappears) | used by parser tests |
 | `ai/parser.rs` | `ActionDataJSONParser` | 115 → 84 | 4 tests incl. Jackson-leniency cases (`asText`, `asLong(0)`) |
 | `ai/schema.rs` | `DynamicSchemaGenerator` | 192 → 87 | 4 tests incl. key-order, string-sorted IDs, history-only channels |
-| `ai/inference.rs` | `InferenceEngine` (**OpenAI Responses API**, not Chat Completions) | 84 → 79 | 4 tests against a local mock server asserting `/responses`, `store:false`, `text.format` strict schema, `reasoning.effort`, `input` (no `messages`), single attempt, refusal/incomplete/error handling |
+| `ai/inference.rs` | `InferenceEngine` on `async-openai` (**OpenAI Responses API**, not Chat Completions) | 84 → 95 | 4 tests against a local mock server asserting `/responses`, `store:false`, strict schema with key order kept, custom `reasoning.effort`, no retry on 429/500, refusal/incomplete/error handling |
 | `db/special_users.rs` | `SpecialUsersRepository` (sqlx) | 61 → 24 | integration test on real Postgres 16 |
 | `discord.rs` | `/mod warn\|timeout\|kick\|ban\|unban` (poise 0.7 / serenity) | 173 → 81 | `cargo check --features discord` (compiles; **not** run against live Discord) |
 
-Overall the ported slice came out at about half the Java line count (856 → ~424 non-test code lines). Naive extrapolation puts the whole bot at ~4–5k lines of Rust, but the Discord UI code (embeds, buttons, select menus) compresses less than the plumbing did, so budget 5–6k.
+Overall the ported slice came out at about half the Java line count (856 → ~440 non-test code lines). Naive extrapolation puts the whole bot at ~4–5k lines of Rust, but the Discord UI code (embeds, buttons, select menus) compresses less than the plumbing did, so budget 5–6k.
 
 Run it: `cargo test` (13 tests; the DB test is skipped unless `MODCORD_TEST_DATABASE_URL` is set). `scripts/apply_changelogs.sh <url>` applies the repo's existing Liquibase SQL to a database.
 
 ## Findings
 
 1. **Migrations carry over untouched.** All 22 `changelog-*.sql` files applied cleanly with plain `psql`, so no schema rewrite is needed. Open decision: production has Liquibase's `DATABASECHANGELOG` table. Either keep running Liquibase (CLI) before startup, or baseline `sqlx migrate` at v23 and write new migrations there.
-2. **Responses API is a clean fit.** It is a single `POST /responses`. A raw `reqwest` client is ~80 lines and removes the OpenAI SDK dependency. `async-openai` also has a Responses module if you'd rather not hand-roll it.
+2. **`async-openai` works for the Responses API, with three catches.** (a) It retries 429/5xx/connect errors 3 times by default; the Java bot makes one attempt, so the retry layer is left out (`middleware` feature). (b) `ReasoningEffort` is a closed enum, so a provider-specific value has to be sent through `create_byot` (`byot` feature). (c) Replies are parsed strictly: a compatible provider that omits `id`, `object`, `model`, `created_at`, `status` or `output` will fail. Check this against the provider you actually use.
 3. **Hidden behaviours to preserve** (found while reading):
    - Schema property order is load-bearing (reason before action); needs `serde_json`'s `preserve_order`, and there is a test for it.
    - Message IDs in the schema are sorted as *strings*, not numbers.
