@@ -1,0 +1,51 @@
+[package]
+name = "modcord"
+version = "4.0.0"
+description = "AI-powered Discord moderation bot"
+edition = "2024"
+rust-version = "1.94"
+publish = false
+
+[dependencies]
+anyhow = "1"
+async-openai = { version = "0.43", default-features = false, features = ["rustls", "responses", "byot", "middleware"] }
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+config = { version = "0.15", default-features = false, features = ["yaml"] }
+dotenvy = "0.15"
+flexi_logger = { version = "0.32", default-features = false, features = ["compress"] }
+futures = "0.3"
+moka = { version = "0.12", features = ["future"] }
+poise = "0.7.1"
+regex = "1"
+reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+serenity = "0.12.5"
+sqlx = { version = "0.9.1", default-features = false, features = [
+    "runtime-tokio",
+    "tls-rustls-ring-webpki",
+    "postgres",
+    "macros",
+    "migrate",
+    "uuid",
+    "chrono",
+] }
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "signal"] }
+tokio-util = { version = "0.7", features = ["rt"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+url = "2"
+uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+testcontainers-modules = { version = "0.16", features = ["postgres"] }
+testcontainers = "0.29"
+tokio-tungstenite = "0.21"
+wiremock = "0.6"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }

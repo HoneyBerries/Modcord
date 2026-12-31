@@ -1,0 +1,172 @@
+use std::collections::HashSet;
+
+use anyhow::Result;
+use serenity::model::id::{GuildId, UserId};
+use sqlx::postgres::{PgArguments, PgRow, Postgres};
+use sqlx::query::Query;
+use sqlx::{PgConnection, Row};
+use uuid::Uuid;
+
+use super::actions::{self, attach_deletions};
+use super::{Db, id};
+use crate::model::Appeal;
+
+macro_rules! select_appeals {
+    ($filter:expr) => {
+        concat!(
+            "SELECT p.appeal_id, p.submitted_at, p.reason AS appeal_reason, \
+                    p.guild_id AS appeal_guild_id, p.user_id AS appeal_user_id, \
+                    a.action_id, a.guild_id, a.user_id, a.moderator_id, a.action, a.reason, \
+                    a.timeout_duration, a.ban_duration, a.created_at \
+             FROM moderation_appeals p \
+             JOIN guild_moderation_actions a ON a.action_id = p.action_id ",
+            $filter
+        )
+    };
+}
+
+/// Appeals that still need a moderator: open, and about an action that has not been reversed.
+macro_rules! select_pending_appeals {
+    ($filter:literal) => {
+        select_appeals!(concat!(
+            "WHERE p.is_open AND NOT EXISTS \
+                (SELECT 1 FROM guild_moderation_action_reversals r WHERE r.action_id = p.action_id) \
+             AND ",
+            $filter,
+            " ORDER BY p.submitted_at"
+        ))
+    };
+}
+
+impl Db {
+    pub async fn create_appeal(
+        &self,
+        guild: GuildId,
+        user: UserId,
+        action_id: Uuid,
+        reason: &str,
+    ) -> Result<Uuid> {
+        let appeal_id = Uuid::new_v4();
+        self.run("create an appeal", async |connection| {
+            sqlx::query(
+                "INSERT INTO moderation_appeals (appeal_id, guild_id, user_id, action_id, reason) \
+                 VALUES ($1, $2, $3, $4, $5)",
+            )
+            .bind(appeal_id)
+            .bind(i64::from(guild))
+            .bind(i64::from(user))
+            .bind(action_id)
+            .bind(reason)
+            .execute(connection)
+            .await?;
+            Ok(appeal_id)
+        })
+        .await
+    }
+
+    /// Returns `false` if the server has no open appeal with this id.
+    pub async fn close_appeal(&self, guild: GuildId, appeal_id: Uuid, note: &str) -> Result<bool> {
+        self.run("close an appeal", async |connection| {
+            let closed = sqlx::query(
+                "UPDATE moderation_appeals \
+                 SET is_open = FALSE, resolution_note = $3, resolved_at = CURRENT_TIMESTAMP \
+                 WHERE appeal_id = $1 AND guild_id = $2 AND is_open",
+            )
+            .bind(appeal_id)
+            .bind(i64::from(guild))
+            .bind(note)
+            .execute(connection)
+            .await?;
+            Ok(closed.rows_affected() > 0)
+        })
+        .await
+    }
+
+    /// Any appeal of this server, open or not.
+    pub async fn appeal(&self, guild: GuildId, appeal_id: Uuid) -> Result<Option<Appeal>> {
+        self.run("load an appeal", async |connection| {
+            let query = sqlx::query(select_appeals!(
+                "WHERE p.appeal_id = $1 AND p.guild_id = $2"
+            ))
+            .bind(appeal_id)
+            .bind(i64::from(guild));
+            Ok(fetch_appeals(connection, query).await?.pop())
+        })
+        .await
+    }
+
+    /// Oldest first.
+    pub async fn open_appeals(&self, guild: GuildId) -> Result<Vec<Appeal>> {
+        self.run("load open appeals", async |connection| {
+            let query =
+                sqlx::query(select_pending_appeals!("p.guild_id = $1")).bind(i64::from(guild));
+            fetch_appeals(connection, query).await
+        })
+        .await
+    }
+
+    /// Oldest first.
+    pub async fn open_appeals_for_member(
+        &self,
+        guild: GuildId,
+        user: UserId,
+    ) -> Result<Vec<Appeal>> {
+        self.run("load a member's open appeals", async |connection| {
+            let query = sqlx::query(select_pending_appeals!(
+                "p.guild_id = $1 AND p.user_id = $2"
+            ))
+            .bind(i64::from(guild))
+            .bind(i64::from(user));
+            fetch_appeals(connection, query).await
+        })
+        .await
+    }
+
+    /// The actions this user already has an open appeal for, in one server or in all of them.
+    pub async fn appealed_action_ids(
+        &self,
+        user: UserId,
+        guild: Option<GuildId>,
+    ) -> Result<HashSet<Uuid>> {
+        self.run("load appealed actions", async |connection| {
+            let ids: Vec<Uuid> = sqlx::query_scalar(
+                "SELECT action_id FROM moderation_appeals \
+                 WHERE user_id = $1 AND is_open AND ($2::BIGINT IS NULL OR guild_id = $2)",
+            )
+            .bind(i64::from(user))
+            .bind(guild.map(i64::from))
+            .fetch_all(connection)
+            .await?;
+            Ok(ids.into_iter().collect())
+        })
+        .await
+    }
+}
+
+async fn fetch_appeals(
+    connection: &mut PgConnection,
+    query: Query<'_, Postgres, PgArguments>,
+) -> sqlx::Result<Vec<Appeal>> {
+    let rows = query.fetch_all(&mut *connection).await?;
+    let mut appeals = rows
+        .iter()
+        .map(from_row)
+        .collect::<sqlx::Result<Vec<_>>>()?;
+    attach_deletions(
+        connection,
+        appeals.iter_mut().map(|appeal| &mut appeal.action),
+    )
+    .await?;
+    Ok(appeals)
+}
+
+fn from_row(row: &PgRow) -> sqlx::Result<Appeal> {
+    Ok(Appeal {
+        id: row.try_get("appeal_id")?,
+        submitted_at: row.try_get("submitted_at")?,
+        guild_id: id(row, "appeal_guild_id")?,
+        user_id: id(row, "appeal_user_id")?,
+        reason: row.try_get("appeal_reason")?,
+        action: actions::from_row(row)?,
+    })
+}

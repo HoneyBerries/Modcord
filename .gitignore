@@ -46,7 +46,7 @@ bin/
 !.env.example
 
 ### Configuration Files ###
-config/
+/config/
 
 
 ### Log Files ###
@@ -60,3 +60,6 @@ config/
 .codex/
 .claude/
 .gemini/
+
+### Rust ###
+/target
