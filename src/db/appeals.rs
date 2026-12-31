@@ -8,7 +8,7 @@ use sqlx::{PgConnection, Row};
 use uuid::Uuid;
 
 use super::actions::{self, attach_deletions};
-use super::{Db, id};
+use super::{Db, optional_id};
 use crate::model::Appeal;
 
 macro_rules! select_appeals {
@@ -39,6 +39,7 @@ macro_rules! select_pending_appeals {
 }
 
 impl Db {
+    /// Fails with [`Gone`](super::Gone) if the action or its server is no longer stored.
     pub async fn create_appeal(
         &self,
         guild: GuildId,
@@ -150,7 +151,7 @@ async fn fetch_appeals(
     let rows = query.fetch_all(&mut *connection).await?;
     let mut appeals = rows
         .iter()
-        .map(from_row)
+        .filter_map(|row| from_row(row).transpose())
         .collect::<sqlx::Result<Vec<_>>>()?;
     attach_deletions(
         connection,
@@ -160,13 +161,21 @@ async fn fetch_appeals(
     Ok(appeals)
 }
 
-fn from_row(row: &PgRow) -> sqlx::Result<Appeal> {
-    Ok(Appeal {
+/// `None` leaves out an appeal that has a zero id, or whose action does.
+fn from_row(row: &PgRow) -> sqlx::Result<Option<Appeal>> {
+    let (Some(guild_id), Some(user_id), Some(action)) = (
+        optional_id(row, "appeal_guild_id")?,
+        optional_id(row, "appeal_user_id")?,
+        actions::from_row(row)?,
+    ) else {
+        return Ok(None);
+    };
+    Ok(Some(Appeal {
         id: row.try_get("appeal_id")?,
         submitted_at: row.try_get("submitted_at")?,
-        guild_id: id(row, "appeal_guild_id")?,
-        user_id: id(row, "appeal_user_id")?,
+        guild_id,
+        user_id,
         reason: row.try_get("appeal_reason")?,
-        action: actions::from_row(row)?,
-    })
+        action,
+    }))
 }

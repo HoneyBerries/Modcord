@@ -10,8 +10,7 @@ use sqlx::query::Query;
 use sqlx::{PgConnection, Row};
 use uuid::Uuid;
 
-use super::preferences::ensure_guild;
-use super::{Db, id};
+use super::{Db, optional_id};
 use crate::model::{Action, ActionType, MessageDeletion};
 
 macro_rules! select_actions {
@@ -26,6 +25,7 @@ macro_rules! select_actions {
 }
 
 impl Db {
+    /// Fails with [`Gone`](super::Gone) if the server has no stored data.
     pub async fn record_action(&self, action: &Action) -> Result<()> {
         let (channels, messages): (Vec<i64>, Vec<i64>) = action
             .deletions
@@ -39,7 +39,6 @@ impl Db {
             .unzip();
 
         self.transaction("record a moderation action", async |connection| {
-            ensure_guild(connection, action.guild_id).await?;
             sqlx::query(
                 "INSERT INTO guild_moderation_actions \
                     (action_id, guild_id, user_id, moderator_id, action, reason, \
@@ -197,21 +196,32 @@ async fn fetch_actions(
     let rows = query.fetch_all(&mut *connection).await?;
     let mut actions = rows
         .iter()
-        .map(from_row)
+        .filter_map(|row| from_row(row).transpose())
         .collect::<sqlx::Result<Vec<_>>>()?;
     attach_deletions(connection, actions.iter_mut()).await?;
     Ok(actions)
 }
 
-/// Reads the columns of `guild_moderation_actions`; the deletions are loaded separately.
-pub(super) fn from_row(row: &PgRow) -> sqlx::Result<Action> {
+/// Reads the columns of `guild_moderation_actions`; the deletions are loaded separately. A row with
+/// a zero id comes back as `None`, to be left out: failing on it would fail the read for every other
+/// row too.
+pub(super) fn from_row(row: &PgRow) -> sqlx::Result<Option<Action>> {
+    let id: Uuid = row.try_get("action_id")?;
+    let (Some(guild_id), Some(user_id), Some(moderator_id)) = (
+        optional_id(row, "guild_id")?,
+        optional_id(row, "user_id")?,
+        optional_id(row, "moderator_id")?,
+    ) else {
+        tracing::warn!("Skipping moderation action {id}: one of its Discord ids is 0");
+        return Ok(None);
+    };
     let kind: &str = row.try_get("action")?;
-    Ok(Action {
-        id: row.try_get("action_id")?,
+    Ok(Some(Action {
+        id,
         created_at: row.try_get("created_at")?,
-        guild_id: id(row, "guild_id")?,
-        user_id: id(row, "user_id")?,
-        moderator_id: id(row, "moderator_id")?,
+        guild_id,
+        user_id,
+        moderator_id,
         kind: kind
             .parse::<ActionType>()
             .map_err(|error| sqlx::Error::ColumnDecode {
@@ -222,7 +232,7 @@ pub(super) fn from_row(row: &PgRow) -> sqlx::Result<Action> {
         timeout_secs: row.try_get("timeout_duration")?,
         ban_secs: row.try_get("ban_duration")?,
         deletions: Vec::new(),
-    })
+    }))
 }
 
 pub(super) async fn attach_deletions(
@@ -247,9 +257,16 @@ pub(super) async fn attach_deletions(
     .await?;
 
     for row in rows {
+        // A zero id names no message, so there is nothing to report for it.
+        let (Some(channel_id), Some(message_id)) = (
+            optional_id(&row, "channel_id")?,
+            optional_id(&row, "message_id")?,
+        ) else {
+            continue;
+        };
         let deletion = MessageDeletion {
-            channel_id: id(&row, "channel_id")?,
-            message_id: id(&row, "message_id")?,
+            channel_id,
+            message_id,
         };
         let action_id: Uuid = row.try_get("action_id")?;
         for action in by_id.get_mut(&action_id).into_iter().flatten() {

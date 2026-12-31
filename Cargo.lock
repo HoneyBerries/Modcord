@@ -2074,7 +2074,6 @@ dependencies = [
  "async-openai",
  "chrono",
  "config",
- "dotenvy",
  "flexi_logger",
  "futures",
  "moka",

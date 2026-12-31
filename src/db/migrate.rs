@@ -1,7 +1,9 @@
 //! Schema migrations, including the one-off takeover of a database managed by Liquibase.
 //!
-//! The takeover records the migrations Liquibase already ran as applied in sqlx's table and leaves
-//! Liquibase's own tables untouched, so the Java bot can still be rolled back to.
+//! The takeover records the changelogs Liquibase already ran as applied in sqlx's table, runs the
+//! rest and leaves Liquibase's own tables untouched. The Java bot can be rolled back to afterwards
+//! only if the database was already at v23, its last schema: Liquibase does not learn of the
+//! migrations the takeover runs itself, and would try to run them again.
 
 use std::collections::BTreeMap;
 
@@ -9,40 +11,51 @@ use anyhow::{Context, Result, bail, ensure};
 use sqlx::migrate::Migrator;
 use sqlx::{Connection, PgConnection};
 
-static MIGRATOR: Migrator = sqlx::migrate!();
-
 /// Stops two instances that start together from both taking over the database.
 const TAKEOVER_LOCK: i64 = 0x006d_6f64_636f_7264;
 
+/// A development version of the Java bot had this changelog, which was never released.
+const ABANDONED_CHANGELOG: i64 = 19;
+
+fn migrator() -> Migrator {
+    let mut migrator = sqlx::migrate!();
+    // An older release must still start after a newer one has migrated the database. The checksums
+    // of the migrations it does have are still verified.
+    migrator.set_ignore_missing(true);
+    migrator
+}
+
 pub(super) async fn run(connection: &mut PgConnection) -> Result<()> {
-    take_over_liquibase(connection)
+    let migrator = migrator();
+    take_over_liquibase(&migrator, connection)
         .await
-        .context("cannot take over the database from Liquibase; nothing in it has been changed")?;
+        .context("cannot take over the existing database; nothing in it has been changed")?;
     // `run` would do the same, but its future is not `Send`.
-    MIGRATOR
+    migrator
         .run_direct(None, connection, false)
         .await
         .context("failed to apply database migrations")
 }
 
-/// Everything happens in one transaction: an interrupted takeover leaves no trace and simply runs
-/// again at the next start.
-async fn take_over_liquibase(connection: &mut PgConnection) -> Result<()> {
+/// Does nothing for a new database or one sqlx already manages. Adopting a Liquibase database,
+/// including running the migrations it lacks, happens in one transaction: if that is interrupted or
+/// fails, the database stays exactly as the Java bot left it.
+async fn take_over_liquibase(migrator: &Migrator, connection: &mut PgConnection) -> Result<()> {
     let mut transaction = connection.begin().await?;
     sqlx::query("SELECT pg_advisory_xact_lock($1)")
         .bind(TAKEOVER_LOCK)
         .execute(&mut *transaction)
         .await?;
 
-    let (liquibase, sqlx_table): (bool, bool) = sqlx::query_as(
-        "SELECT to_regclass('databasechangelog') IS NOT NULL, \
+    // The tables are looked for before the history: sqlx commits a migration together with its
+    // history row, so another instance filling a new database cannot make one appear without it.
+    let (has_tables, liquibase, sqlx_table): (bool, bool, bool) = sqlx::query_as(
+        "SELECT to_regclass('guild_preferences') IS NOT NULL, \
+                to_regclass('databasechangelog') IS NOT NULL, \
                 to_regclass('_sqlx_migrations') IS NOT NULL",
     )
     .fetch_one(&mut *transaction)
     .await?;
-    if !liquibase {
-        return Ok(());
-    }
     if sqlx_table {
         let tracked: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM _sqlx_migrations)")
             .fetch_one(&mut *transaction)
@@ -52,33 +65,40 @@ async fn take_over_liquibase(connection: &mut PgConnection) -> Result<()> {
         }
     }
 
-    let changesets: Vec<(String, String, String)> =
-        sqlx::query_as("SELECT id, author, filename FROM databasechangelog")
-            .fetch_all(&mut *transaction)
-            .await?;
-    let known: Vec<i64> = MIGRATOR.iter().map(|migration| migration.version).collect();
-    let applied = applied_versions(&changesets, &known)?;
-
-    match applied.last() {
-        Some(&latest) => {
-            MIGRATOR
-                .run_direct(Some(latest), &mut *transaction, true)
+    let applied = if liquibase {
+        let changesets: Vec<(String, String, String)> =
+            sqlx::query_as("SELECT id, author, filename FROM databasechangelog")
+                .fetch_all(&mut *transaction)
                 .await?;
-            tracing::info!(
-                "Taking over the database from Liquibase: changelogs up to v{latest} are already applied"
-            );
+        let known: Vec<i64> = migrator.iter().map(|migration| migration.version).collect();
+        applied_versions(&changesets, &known)?
+    } else {
+        Vec::new()
+    };
+    // Running the migrations over tables of unknown age, or marking them applied when there is
+    // nothing there, would both wreck the database.
+    ensure!(
+        has_tables != applied.is_empty(),
+        if has_tables {
+            "the bot's tables exist but no migration history describes them"
+        } else {
+            "the Liquibase history lists changelogs but the bot's tables are missing"
         }
-        None => {
-            let populated: bool =
-                sqlx::query_scalar("SELECT to_regclass('guild_preferences') IS NOT NULL")
-                    .fetch_one(&mut *transaction)
-                    .await?;
-            ensure!(
-                !populated,
-                "databasechangelog is empty but the tables exist"
-            );
-        }
-    }
+    );
+    let Some(&latest) = applied.last() else {
+        return Ok(());
+    };
+
+    tracing::info!(
+        "Taking over the database from Liquibase: changelogs up to v{latest} are already applied"
+    );
+    migrator
+        .run_direct(Some(latest), &mut *transaction, true)
+        .await?;
+    migrator
+        .run_direct(None, &mut *transaction, false)
+        .await
+        .context("failed to apply database migrations")?;
     transaction.commit().await?;
     Ok(())
 }
@@ -88,6 +108,10 @@ async fn take_over_liquibase(connection: &mut PgConnection) -> Result<()> {
 fn applied_versions(changesets: &[(String, String, String)], known: &[i64]) -> Result<Vec<i64>> {
     let mut files: BTreeMap<i64, Vec<(&str, &str)>> = BTreeMap::new();
     for (id, author, filename) in changesets {
+        if changelog_version(filename) == Some(ABANDONED_CHANGELOG) {
+            tracing::warn!("Ignoring {filename}, which was never part of a release");
+            continue;
+        }
         let version = changelog_version(filename)
             .filter(|version| known.contains(version))
             .with_context(|| format!("unknown Liquibase changelog {filename:?}"))?;
@@ -133,7 +157,10 @@ mod tests {
     use super::*;
 
     fn known() -> Vec<i64> {
-        MIGRATOR.iter().map(|migration| migration.version).collect()
+        migrator()
+            .iter()
+            .map(|migration| migration.version)
+            .collect()
     }
 
     /// The rows Liquibase writes when it applies every changelog up to `latest`.
@@ -203,9 +230,19 @@ mod tests {
     }
 
     #[test]
+    fn the_unreleased_changelog_is_ignored() {
+        let mut rows = history(23);
+        rows.push((
+            "19".into(),
+            "modcord".into(),
+            "db/changelog/changelog-v19.sql".into(),
+        ));
+        assert_eq!(applied_versions(&rows, &known()).unwrap(), known());
+    }
+
+    #[test]
     fn unknown_files_are_refused() {
         for filename in [
-            "db/changelog/changelog-v19.sql",
             "db/changelog/changelog-v24.sql",
             "db/changelog/changelog-v1.sql",
             "db/changelog/changelog-v05.sql",

@@ -9,8 +9,9 @@ use sqlx::Connection;
 
 use super::Db;
 
-/// A health check that takes this long counts as failed.
-const HEALTH_TIMEOUT: Duration = Duration::from_secs(5);
+/// A health check that takes this long counts as failed. It leaves room to replace one dead
+/// connection and still answer a Discord interaction, which expires after three seconds.
+const HEALTH_TIMEOUT: Duration = Duration::from_millis(2500);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PoolStats {

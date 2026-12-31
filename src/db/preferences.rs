@@ -1,9 +1,9 @@
 use anyhow::Result;
 use serenity::model::id::{ChannelId, GuildId};
+use sqlx::Row;
 use sqlx::postgres::PgRow;
-use sqlx::{PgConnection, Row};
 
-use super::{Db, id, optional_id};
+use super::{Db, optional_id};
 use crate::model::GuildPreferences;
 
 impl Db {
@@ -11,7 +11,7 @@ impl Db {
     pub async fn preferences(&self, guild: GuildId) -> Result<Option<GuildPreferences>> {
         self.run("load guild preferences", async |connection| {
             sqlx::query(
-                "SELECT guild_id, ai_enabled, rules_channel_id, audit_log_channel_id, \
+                "SELECT ai_enabled, rules_channel_id, audit_log_channel_id, \
                         auto_warn_enabled, auto_delete_enabled, auto_timeout_enabled, \
                         auto_kick_enabled, auto_ban_enabled, remove_on_delete, appeals_enabled \
                  FROM guild_preferences WHERE guild_id = $1",
@@ -19,7 +19,7 @@ impl Db {
             .bind(i64::from(guild))
             .fetch_optional(connection)
             .await?
-            .map(|row| from_row(&row))
+            .map(|row| from_row(guild, &row))
             .transpose()
         })
         .await
@@ -64,21 +64,9 @@ impl Db {
     }
 }
 
-/// Most tables reference `guild_preferences`, so writes to them create the row first.
-pub(super) async fn ensure_guild(
-    connection: &mut PgConnection,
-    guild: GuildId,
-) -> sqlx::Result<()> {
-    sqlx::query("INSERT INTO guild_preferences (guild_id) VALUES ($1) ON CONFLICT DO NOTHING")
-        .bind(i64::from(guild))
-        .execute(connection)
-        .await?;
-    Ok(())
-}
-
-fn from_row(row: &PgRow) -> sqlx::Result<GuildPreferences> {
+fn from_row(guild_id: GuildId, row: &PgRow) -> sqlx::Result<GuildPreferences> {
     Ok(GuildPreferences {
-        guild_id: id(row, "guild_id")?,
+        guild_id,
         ai_enabled: row.try_get("ai_enabled")?,
         rules_channel_id: optional_id::<ChannelId>(row, "rules_channel_id")?,
         audit_log_channel_id: optional_id::<ChannelId>(row, "audit_log_channel_id")?,

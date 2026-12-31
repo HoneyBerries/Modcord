@@ -4,7 +4,6 @@ use anyhow::Result;
 use serenity::model::id::{ChannelId, GuildId};
 use sqlx::Row;
 
-use super::preferences::ensure_guild;
 use super::{Db, optional_id};
 use crate::model::{ChannelGuidelines, GuildRules};
 
@@ -27,9 +26,9 @@ impl Db {
         .await
     }
 
+    /// Fails with [`Gone`](super::Gone) if the server has no stored data.
     pub async fn save_guild_rules(&self, rules: &GuildRules) -> Result<()> {
-        self.transaction("save guild rules", async |connection| {
-            ensure_guild(connection, rules.guild_id).await?;
+        self.run("save guild rules", async |connection| {
             sqlx::query(
                 "INSERT INTO guild_rules (guild_id, rules_channel_id, rules_text) \
                  VALUES ($1, $2, $3) \
@@ -73,9 +72,9 @@ impl Db {
         .await
     }
 
+    /// Fails with [`Gone`](super::Gone) if the server has no stored data.
     pub async fn save_channel_guidelines(&self, guidelines: &ChannelGuidelines) -> Result<()> {
-        self.transaction("save channel guidelines", async |connection| {
-            ensure_guild(connection, guidelines.guild_id).await?;
+        self.run("save channel guidelines", async |connection| {
             sqlx::query(
                 "INSERT INTO guild_channel_guidelines (guild_id, channel_id, guidelines) \
                  VALUES ($1, $2, $3) \

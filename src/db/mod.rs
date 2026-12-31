@@ -1,5 +1,6 @@
-//! PostgreSQL access. Every method is bounded by a client-side time limit, so a connection that has
-//! silently died cannot hang its caller or keep its place in the pool.
+//! PostgreSQL access. A connection can die without either end being told, so nothing here waits for
+//! the server indefinitely: queries, the liveness check and shutdown all have client-side time
+//! limits, and a connection that did not answer in time is discarded instead of being reused.
 
 mod actions;
 mod admin;
@@ -28,6 +29,7 @@ pub(crate) use url::validate_url;
 
 pub const QUERY_TIMEOUT: Duration = Duration::from_secs(30);
 const MIGRATION_TIMEOUT: Duration = Duration::from_secs(300);
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(10);
 
 const MAX_CONNECTIONS: u32 = 10;
 const MIN_CONNECTIONS: u32 = 2;
@@ -37,7 +39,16 @@ const IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 /// Azure drops idle connections after about four minutes without telling either end, so one that has
 /// been idle for longer than this is replaced instead of trusted.
 const MAX_TRUSTED_IDLE: Duration = Duration::from_secs(180);
-const PING_TIMEOUT: Duration = Duration::from_secs(5);
+/// Checked before a connection is handed out, often for a Discord interaction, which expires after
+/// three seconds.
+const PING_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// A write found that what it belongs to is no longer stored: the server has removed the bot and its
+/// data was purged, or the action in question was. Test for it with `error.is::<Gone>()`, and then
+/// neither act on what could not be recorded nor recreate the data.
+#[derive(Debug, thiserror::Error)]
+#[error("the server or record this belongs to is no longer stored")]
+pub struct Gone;
 
 pub struct Db {
     pool: PgPool,
@@ -50,6 +61,15 @@ impl Db {
     /// Liquibase-based bot managed if that is what it finds.
     pub async fn connect(config: &DatabaseConfig, password: &str) -> Result<Self> {
         let options = connect_options(&config.url, &config.username, password)?;
+        // Goes to the log, so it is put together from the parts that are not secret.
+        let target = format!(
+            "{}:{}/{}",
+            options.get_host(),
+            options.get_port(),
+            // PostgreSQL's own default.
+            options.get_database().unwrap_or(options.get_username())
+        );
+        tracing::info!("Connecting to the database at {target}");
         let pool = PgPoolOptions::new()
             .max_connections(MAX_CONNECTIONS)
             .min_connections(MIN_CONNECTIONS)
@@ -71,7 +91,7 @@ impl Db {
             })
             .connect_with(options)
             .await
-            .context("could not connect to the database")?;
+            .with_context(|| format!("could not connect to the database at {target}"))?;
 
         let mut connection = pool.acquire().await?;
         tokio::time::timeout(MIGRATION_TIMEOUT, migrate::run(&mut connection))
@@ -86,15 +106,14 @@ impl Db {
         })
     }
 
-    /// Changes the time limit for each operation from [`QUERY_TIMEOUT`].
-    #[must_use]
-    pub fn with_query_timeout(mut self, limit: Duration) -> Self {
-        self.query_timeout = limit;
-        self
-    }
-
+    /// Waits for connections in use to be handed back, but not for ever: shutdown has to finish.
     pub async fn close(&self) {
-        self.pool.close().await;
+        if tokio::time::timeout(CLOSE_TIMEOUT, self.pool.close())
+            .await
+            .is_err()
+        {
+            tracing::warn!("Database connections were still in use after {CLOSE_TIMEOUT:?}");
+        }
     }
 
     async fn run<T>(
@@ -109,7 +128,7 @@ impl Db {
                 .map_err(|_| anyhow!("no answer within {:?}", self.query_timeout))?;
             // After an error reported by the server the protocol is still in step.
             lease.reusable = matches!(result, Ok(_) | Err(sqlx::Error::Database(_)));
-            anyhow::Ok(result?)
+            result.map_err(mark_gone)
         };
         outcome
             .await
@@ -139,6 +158,15 @@ impl Db {
             reusable: false,
         })
     }
+}
+
+fn mark_gone(error: sqlx::Error) -> anyhow::Error {
+    // Every foreign key leads to a server's row or to one of its actions.
+    let orphaned = error
+        .as_database_error()
+        .is_some_and(|error| error.is_foreign_key_violation());
+    let error = anyhow::Error::new(error);
+    if orphaned { error.context(Gone) } else { error }
 }
 
 /// A checked-out connection that is closed, not returned, unless the work on it finished. After a
@@ -172,18 +200,73 @@ impl Drop for Waiting<'_> {
     }
 }
 
-/// Reads a Discord id, which is stored in a `BIGINT` column with the same bit pattern.
-fn id<T: From<NonZeroU64>>(row: &PgRow, column: &str) -> sqlx::Result<T> {
-    optional_id(row, column)?.ok_or_else(|| sqlx::Error::ColumnDecode {
-        index: column.to_owned(),
-        source: "not a Discord id".into(),
-    })
-}
-
-/// Like [`id`], with `NULL` and zero both meaning "none".
+/// Reads a Discord id, which is stored in a `BIGINT` column with the same bit pattern. `NULL` and
+/// zero, which no Discord id is, both come back as `None`.
 fn optional_id<T: From<NonZeroU64>>(row: &PgRow, column: &str) -> sqlx::Result<Option<T>> {
     let raw: Option<i64> = row.try_get(column)?;
     Ok(raw
         .and_then(|raw| NonZeroU64::new(raw.cast_unsigned()))
         .map(T::from))
+}
+
+#[cfg(test)]
+mod tests {
+    use serenity::model::id::GuildId;
+    use testcontainers::ImageExt;
+    use testcontainers::runners::AsyncRunner;
+    use testcontainers_modules::postgres::Postgres as PostgresImage;
+
+    use super::*;
+
+    // Here rather than with the other database tests because it needs a shorter time limit than the
+    // public API offers.
+    #[tokio::test]
+    #[ignore = "needs Docker"]
+    async fn stuck_queries_time_out_without_draining_the_pool() -> Result<()> {
+        let container = PostgresImage::default()
+            .with_tag("18-alpine")
+            .start()
+            .await?;
+        let address = format!(
+            "{}:{}/postgres",
+            container.get_host().await?,
+            container.get_host_port_ipv4(5432).await?
+        );
+        let config = DatabaseConfig {
+            url: format!("postgresql://{address}"),
+            username: "postgres".into(),
+        };
+        let mut db = Db::connect(&config, "postgres").await?;
+        db.query_timeout = Duration::from_millis(300);
+        let guild = GuildId::new(1);
+
+        let mut blocker =
+            PgConnection::connect(&format!("postgresql://postgres:postgres@{address}")).await?;
+        let mut lock = blocker.begin().await?;
+        sqlx::raw_sql("LOCK TABLE guild_rules IN ACCESS EXCLUSIVE MODE")
+            .execute(&mut *lock)
+            .await?;
+
+        // More attempts than the pool has connections: each must be discarded, not held.
+        for _ in 0..12 {
+            let error = db.guild_rules(guild).await.unwrap_err();
+            assert!(
+                format!("{error:#}").contains("no answer within"),
+                "{error:#}"
+            );
+        }
+        // The same holds when the caller gives up before the database does.
+        for _ in 0..12 {
+            let abandoned =
+                tokio::time::timeout(Duration::from_millis(50), db.guild_rules(guild)).await;
+            assert!(abandoned.is_err());
+        }
+        // Unrelated queries still get a connection while the lock is held.
+        assert_eq!(db.preferences(guild).await?, None);
+
+        lock.rollback().await?;
+        assert_eq!(db.guild_rules(guild).await?, None);
+        assert!(db.pool_stats().total <= MAX_CONNECTIONS);
+        Ok(())
+    }
 }

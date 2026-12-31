@@ -3,7 +3,6 @@
 use anyhow::Result;
 use serenity::model::id::{ChannelId, GuildId, RoleId, UserId};
 
-use super::preferences::ensure_guild;
 use super::{Db, optional_id};
 use crate::model::{Exempt, Exemptions};
 
@@ -35,7 +34,8 @@ impl Db {
         .await
     }
 
-    /// Excluding something that is already excluded changes nothing.
+    /// Excluding something that is already excluded changes nothing. An administrator asked for
+    /// this, so unlike other writes it sets the server up if need be.
     pub async fn add_exemption(&self, guild: GuildId, target: Exempt) -> Result<()> {
         let (sql, target_id) = match target {
             Exempt::User(user) => (
@@ -55,7 +55,12 @@ impl Db {
             ),
         };
         self.transaction("add an exemption", async |connection| {
-            ensure_guild(connection, guild).await?;
+            sqlx::query(
+                "INSERT INTO guild_preferences (guild_id) VALUES ($1) ON CONFLICT DO NOTHING",
+            )
+            .bind(i64::from(guild))
+            .execute(&mut *connection)
+            .await?;
             sqlx::query(sql)
                 .bind(i64::from(guild))
                 .bind(target_id)

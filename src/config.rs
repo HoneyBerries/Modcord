@@ -52,8 +52,8 @@ pub fn create_missing_files(base: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Settings from the environment. `.env` takes precedence over the process environment, which is
-/// read but never modified.
+/// Settings from the process environment and `.env`. The process environment wins, as it did in the
+/// Java bot, and is never modified.
 pub struct Env {
     file: HashMap<String, String>,
     process: HashMap<String, String>,
@@ -80,9 +80,9 @@ impl Env {
         Self { file, process }
     }
 
-    /// The value of `name`; a blank one counts as unset.
+    /// The value of `name`. A blank one counts as unset, so it does not hide a value in `.env`.
     pub fn get(&self, name: &str) -> Option<&str> {
-        [&self.file, &self.process]
+        [&self.process, &self.file]
             .into_iter()
             .filter_map(|source| source.get(name))
             .map(String::as_str)
@@ -101,28 +101,39 @@ fn parse_env_file(text: &str) -> Result<HashMap<String, String>> {
             continue;
         }
         // Errors name the line only: its content may be a secret.
-        let malformed = || anyhow!("line {} is not of the form NAME=value", number + 1);
+        let error = |problem| anyhow!("line {} {problem}", number + 1);
         let line = line.strip_prefix("export ").unwrap_or(line);
-        let (name, value) = line.split_once('=').ok_or_else(malformed)?;
-        let name = name.trim();
-        ensure!(!name.is_empty(), malformed());
-        let value = parse_env_value(value.trim()).ok_or_else(malformed)?;
+        let (name, value) = line
+            .split_once('=')
+            .map(|(name, value)| (name.trim(), value.trim()))
+            .filter(|(name, _)| !name.is_empty())
+            .ok_or_else(|| error("is not of the form NAME=value"))?;
+        let value = parse_env_value(value).map_err(error)?;
         values.insert(name.to_owned(), value.to_owned());
     }
     Ok(values)
 }
 
-/// A quoted value ends at the first matching quote that only a comment follows; an unquoted value
-/// ends at the first `#`. `None` means a quote is never closed.
-fn parse_env_value(value: &str) -> Option<&str> {
+/// A value that opens with a quote ends at the first matching quote that has nothing but a comment
+/// after it, so the same quote may also appear inside. An unquoted value ends at the first `#`. The
+/// error says what is wrong with the quoting.
+fn parse_env_value(value: &str) -> Result<&str, &'static str> {
     let Some(quote) = value.chars().next().filter(|c| matches!(c, '"' | '\'')) else {
-        return Some(value.split('#').next().unwrap_or_default().trim_end());
+        return Ok(value.split('#').next().unwrap_or_default().trim_end());
     };
     let quoted = &value[1..];
-    quoted.match_indices(quote).find_map(|(end, _)| {
-        let rest = quoted[end + 1..].trim_start();
-        (rest.is_empty() || rest.starts_with('#')).then(|| &quoted[..end])
-    })
+    quoted
+        .match_indices(quote)
+        .find(|(end, _)| {
+            let rest = quoted[end + 1..].trim_start();
+            rest.is_empty() || rest.starts_with('#')
+        })
+        .map(|(end, _)| &quoted[..end])
+        .ok_or(if quoted.contains(quote) {
+            "has text after the closing quote"
+        } else {
+            "has a quote that is never closed"
+        })
 }
 
 pub struct Secrets {
@@ -594,25 +605,29 @@ mod tests {
     #[test]
     fn environment_overrides_the_database_settings() {
         let env = env(
-            &[("DB_URL", "postgresql://other/db")],
-            &[("DB_USERNAME", "someone"), ("DB_URL", "postgresql://no/db")],
+            &[
+                ("DB_URL", "postgresql://file/db"),
+                ("DB_USERNAME", "someone"),
+            ],
+            &[("DB_URL", "postgresql://process/db")],
         );
         let config = Config::parse(DEFAULT_CONFIG, "prompt".into(), &env).unwrap();
-        assert_eq!(config.database.url, "postgresql://other/db");
+        assert_eq!(config.database.url, "postgresql://process/db");
         assert_eq!(config.database.username, "someone");
     }
 
     #[test]
-    fn dot_env_wins_and_blank_values_fall_through() {
+    fn the_process_environment_wins_and_blank_values_fall_through() {
         let env = env(
-            &[("A", "file"), ("B", "  "), ("C", "")],
-            &[("A", "process"), ("B", "process"), ("D", "process")],
+            &[("A", "file"), ("B", "file"), ("C", "file"), ("E", "")],
+            &[("A", "process"), ("B", "  "), ("D", "process"), ("E", " ")],
         );
-        assert_eq!(env.get("A"), Some("file"));
-        assert_eq!(env.get("B"), Some("process"));
-        assert_eq!(env.get("C"), None);
+        assert_eq!(env.get("A"), Some("process"));
+        assert_eq!(env.get("B"), Some("file"));
+        assert_eq!(env.get("C"), Some("file"));
         assert_eq!(env.get("D"), Some("process"));
         assert_eq!(env.get("E"), None);
+        assert_eq!(env.get("F"), None);
     }
 
     #[test]
@@ -626,6 +641,7 @@ mod tests {
             "DOUBLE=\"a # b\" # why\n",
             "SINGLE='pa\"ss\\n'\n",
             "INNER=\"a\\\"b\"\n",
+            "UNESCAPED=\"a\" b\" # \"c\"\n",
             "export EXPORTED=1\n",
             "EQUALS=a=b\n",
             "EMPTY=\n",
@@ -640,6 +656,7 @@ mod tests {
             ("DOUBLE", "a # b"),
             ("SINGLE", "pa\"ss\\n"),
             ("INNER", "a\\\"b"),
+            ("UNESCAPED", "a\" b"),
             ("EXPORTED", "1"),
             ("EQUALS", "a=b"),
             ("EMPTY", ""),
@@ -647,14 +664,24 @@ mod tests {
         ] {
             assert_eq!(parsed[name], value, "{name}");
         }
-        assert_eq!(parsed.len(), 10);
+        assert_eq!(parsed.len(), 11);
     }
 
     #[test]
     fn malformed_env_lines_are_reported_without_their_content() {
-        for text in ["ok=1\nhunter2", "ok=1\n=hunter2", "ok=1\nA=\"hunter2"] {
-            let error = format!("{:#}", parse_env_file(text).unwrap_err());
+        for (line, problem) in [
+            ("hunter2", "NAME=value"),
+            ("=hunter2", "NAME=value"),
+            ("A=\"hunter2", "never closed"),
+            ("A='hunter2\"", "never closed"),
+            ("A=\"hunter2\" x", "after the closing quote"),
+        ] {
+            let error = format!(
+                "{:#}",
+                parse_env_file(&format!("ok=1\n{line}")).unwrap_err()
+            );
             assert!(error.contains("line 2"), "{error}");
+            assert!(error.contains(problem), "{line}: {error}");
             assert!(!error.contains("hunter2"), "{error}");
         }
     }

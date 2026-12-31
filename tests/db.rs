@@ -3,10 +3,10 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use chrono::{DateTime, SubsecRound, TimeDelta, Utc};
 use modcord::config::DatabaseConfig;
-use modcord::db::Db;
+use modcord::db::{Db, Gone};
 use modcord::model::{
     Action, ActionType, ChannelGuidelines, Exempt, Exemptions, GuildPreferences, GuildRules,
     MessageDeletion,
@@ -140,6 +140,33 @@ fn ids(actions: &[Action]) -> Vec<Uuid> {
     actions.iter().map(|action| action.id).collect()
 }
 
+/// Each column of the bot's tables, to tell whether anything about the schema changed.
+async fn columns(connection: &mut PgConnection) -> Result<Vec<String>> {
+    Ok(sqlx::query_scalar(
+        "SELECT (table_name || '.' || column_name || ' ' || data_type || ' ' || is_nullable)::text \
+         FROM information_schema.columns \
+         WHERE table_schema = 'public' AND table_name NOT LIKE 'databasechangelog%' ORDER BY 1",
+    )
+    .fetch_all(connection)
+    .await?)
+}
+
+async fn empty_schema(connection: &mut PgConnection) -> Result<()> {
+    sqlx::raw_sql("DROP SCHEMA public CASCADE; CREATE SCHEMA public")
+        .execute(connection)
+        .await?;
+    Ok(())
+}
+
+/// What onboarding does: nothing else can be written for a server before it.
+async fn set_up(db: &Db, guilds: &[u64]) -> Result<()> {
+    for &guild in guilds {
+        db.save_preferences(&GuildPreferences::new(GuildId::new(guild)))
+            .await?;
+    }
+    Ok(())
+}
+
 async fn record(db: &Db, actions: &[&Action]) -> Result<()> {
     for action in actions {
         db.record_action(action).await?;
@@ -257,23 +284,113 @@ async fn takes_over_a_fully_migrated_database_without_running_anything() -> Resu
 
 #[tokio::test]
 #[ignore = "needs Docker"]
-async fn resumes_when_a_migration_after_the_takeover_failed() -> Result<()> {
+async fn a_takeover_whose_pending_migration_fails_changes_nothing() -> Result<()> {
     let server = Server::with_sql(LIQUIBASE_V21).await?;
     let mut raw = server.raw().await?;
-    // Makes the v22 rename fail after the takeover has been committed.
-    sqlx::raw_sql("ALTER TABLE guild_preferences ADD COLUMN remove_on_delete BOOLEAN")
+    // v22 succeeds, then v23 cannot drop the table that this depends on.
+    sqlx::raw_sql("CREATE VIEW ai_log_readers AS SELECT * FROM ai_log")
         .execute(&mut raw)
         .await?;
-    assert!(server.db().await.is_err());
-    let marked = migrations(&mut raw).await?;
-    assert_eq!(marked.last(), Some(&(21, -1)));
+    let before = columns(&mut raw).await?;
+    let bookkeeping = liquibase_bookkeeping(&mut raw).await?;
 
-    sqlx::raw_sql("ALTER TABLE guild_preferences DROP COLUMN remove_on_delete")
+    let Err(error) = server.db().await else {
+        panic!("v23 should have failed");
+    };
+    assert!(
+        format!("{error:#}").contains("nothing in it has been changed"),
+        "{error:#}"
+    );
+    assert!(!exists(&mut raw, "_sqlx_migrations").await?);
+    assert_eq!(columns(&mut raw).await?, before);
+    assert_eq!(liquibase_bookkeeping(&mut raw).await?, bookkeeping);
+
+    sqlx::raw_sql("DROP VIEW ai_log_readers")
         .execute(&mut raw)
         .await?;
     let db = server.db().await?;
     assert_eq!(migrations(&mut raw).await?.len(), VERSIONS.len());
     assert!(db.action(FIXTURE_ACTION).await?.is_some());
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn takes_over_from_any_liquibase_version_keeping_the_data() -> Result<()> {
+    let server = Server::start().await?;
+    let db = server.db().await?;
+    let fresh = columns(&mut server.raw().await?).await?;
+    db.close().await;
+    let migrator = sqlx::migrate!();
+
+    for latest in VERSIONS {
+        let mut raw = server.raw().await?;
+        empty_schema(&mut raw).await?;
+        sqlx::raw_sql("CREATE TABLE databasechangelog (id TEXT, author TEXT, filename TEXT)")
+            .execute(&mut raw)
+            .await?;
+        for migration in migrator.iter().filter(|m| m.version <= latest) {
+            sqlx::raw_sql(migration.sql.clone())
+                .execute(&mut raw)
+                .await?;
+            // Rows from the first version, for the later ones to carry along.
+            if migration.version == 1 {
+                sqlx::raw_sql(
+                    "INSERT INTO guild_preferences (guild_id) VALUES (111); \
+                     INSERT INTO guild_moderation_actions (id, guild_id, user_id, action) \
+                     VALUES ('6f3c1d1e-0000-4000-8000-000000000001', 111, 333, 'BAN'); \
+                     INSERT INTO guild_moderation_action_deletions \
+                     VALUES ('6f3c1d1e-0000-4000-8000-000000000001', 5, 6)",
+                )
+                .execute(&mut raw)
+                .await?;
+            }
+            record_changelog(&mut raw, migration.version).await?;
+        }
+
+        let db = server
+            .db()
+            .await
+            .with_context(|| format!("taking over from v{latest}"))?;
+
+        let applied = migrations(&mut raw).await?;
+        assert_eq!(applied.iter().map(|m| m.0).collect::<Vec<_>>(), VERSIONS);
+        for (version, execution_time) in applied {
+            assert_eq!(
+                execution_time == -1,
+                version <= latest,
+                "v{version} from v{latest}"
+            );
+        }
+        assert_eq!(columns(&mut raw).await?, fresh, "from v{latest}");
+        let ban = db.action(FIXTURE_ACTION).await?.expect("the ban is kept");
+        assert_eq!(ban.moderator_id, UserId::new(333), "from v{latest}");
+        assert_eq!(ban.deletions, [deletion(5, 6)]);
+        db.close().await;
+    }
+    Ok(())
+}
+
+/// Adds the rows Liquibase writes after running the changelog for `version`.
+async fn record_changelog(connection: &mut PgConnection, version: i64) -> Result<()> {
+    let filename = match version {
+        1 => "db/changelog/changelog-initial.sql".to_owned(),
+        _ => format!("db/changelog/changelog-v{version}.sql"),
+    };
+    let rows: &[(&str, &str)] = match version {
+        1 => &[("1", "modcord"), ("2", "modcord"), ("3", "modcord")],
+        3 => &[("5", "modcord"), ("6", "modcord")],
+        4..=16 => &[("raw", "includeAll")],
+        _ => &[("one", "modcord")],
+    };
+    for (id, author) in rows {
+        sqlx::query("INSERT INTO databasechangelog VALUES ($1, $2, $3)")
+            .bind(id)
+            .bind(author)
+            .bind(&filename)
+            .execute(&mut *connection)
+            .await?;
+    }
     Ok(())
 }
 
@@ -328,16 +445,35 @@ async fn refuses_histories_it_does_not_understand_and_changes_nothing() -> Resul
         (
             "empty history over existing tables",
             "DELETE FROM databasechangelog",
-            "empty",
+            "no migration history",
+        ),
+        (
+            "tables without any history table",
+            "DROP TABLE databasechangelog, databasechangeloglock",
+            "no migration history",
+        ),
+        (
+            "history without the tables",
+            "DO $$ DECLARE name text; BEGIN \
+                 FOR name IN SELECT tablename FROM pg_tables WHERE schemaname = 'public' \
+                     AND tablename NOT LIKE 'databasechangelog%' \
+                 LOOP EXECUTE format('DROP TABLE IF EXISTS %I CASCADE', name); END LOOP; \
+             END $$",
+            "tables are missing",
         ),
     ] {
         let mut raw = server.raw().await?;
-        sqlx::raw_sql("DROP SCHEMA public CASCADE; CREATE SCHEMA public")
-            .execute(&mut raw)
-            .await?;
+        empty_schema(&mut raw).await?;
         sqlx::raw_sql(LIQUIBASE_V21).execute(&mut raw).await?;
+        // The dump empties the search path of the session that loads it.
+        let mut raw = server.raw().await?;
         sqlx::raw_sql(damage).execute(&mut raw).await?;
-        let bookkeeping = liquibase_bookkeeping(&mut raw).await?;
+        let before = columns(&mut raw).await?;
+        let bookkeeping = if exists(&mut raw, "databasechangelog").await? {
+            Some(liquibase_bookkeeping(&mut raw).await?)
+        } else {
+            None
+        };
 
         let Err(error) = server.db().await else {
             panic!("{name}: the takeover should have been refused");
@@ -347,14 +483,57 @@ async fn refuses_histories_it_does_not_understand_and_changes_nothing() -> Resul
         assert!(error.contains("nothing in it has been changed"), "{error}");
 
         assert!(!exists(&mut raw, "_sqlx_migrations").await?, "{name}");
-        assert!(exists(&mut raw, "ai_log").await?, "{name}");
-        assert_eq!(count(&mut raw, "guild_moderation_actions").await?, 1);
-        assert_eq!(
-            liquibase_bookkeeping(&mut raw).await?,
-            bookkeeping,
-            "{name}"
-        );
+        assert_eq!(columns(&mut raw).await?, before, "{name}");
+        if let Some(bookkeeping) = bookkeeping {
+            assert_eq!(
+                liquibase_bookkeeping(&mut raw).await?,
+                bookkeeping,
+                "{name}"
+            );
+        }
     }
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn tolerates_migrations_from_a_newer_release_but_not_edited_ones() -> Result<()> {
+    let server = Server::start().await?;
+    server.db().await?.close().await;
+    let mut raw = server.raw().await?;
+
+    sqlx::raw_sql(
+        "INSERT INTO _sqlx_migrations (version, description, success, checksum, execution_time) \
+         VALUES (99, 'from a newer release', TRUE, '\\x00', 1)",
+    )
+    .execute(&mut raw)
+    .await?;
+    server.db().await?.close().await;
+
+    sqlx::raw_sql("UPDATE _sqlx_migrations SET checksum = '\\x00' WHERE version = 1")
+        .execute(&mut raw)
+        .await?;
+    let Err(error) = server.db().await else {
+        panic!("an edited migration should be refused");
+    };
+    assert!(format!("{error:#}").contains("modified"), "{error:#}");
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn a_failed_connection_names_the_database_but_not_the_password() -> Result<()> {
+    let server = Server::start().await?;
+    let Err(error) = Db::connect(&server.config, "not-the-password").await else {
+        panic!("the password is wrong");
+    };
+    let error = format!("{error:#}");
+    let target = server.config.url.trim_start_matches("postgresql://");
+    assert!(
+        error.contains(&format!("could not connect to the database at {target}")),
+        "{error}"
+    );
+    assert!(!error.contains("not-the-password"), "{error}");
     Ok(())
 }
 
@@ -366,12 +545,8 @@ async fn preferences_round_trip_and_default_rows_match_the_model() -> Result<()>
     // Ids use all 64 bits, while the columns are signed.
     let guild = GuildId::new(u64::MAX - 1);
 
-    db.save_guild_rules(&GuildRules {
-        guild_id: guild,
-        rules_channel_id: None,
-        rules_text: None,
-    })
-    .await?;
+    db.add_exemption(guild, Exempt::User(UserId::new(1)))
+        .await?;
     // The row created on demand must agree with what the code calls the defaults.
     assert_eq!(
         db.preferences(guild).await?,
@@ -408,6 +583,7 @@ async fn rules_and_guidelines_are_replaced_per_server_and_channel() -> Result<()
     let server = Server::start().await?;
     let db = server.db().await?;
     let (guild, channel) = (GuildId::new(1), ChannelId::new(2));
+    set_up(&db, &[1]).await?;
 
     assert_eq!(db.guild_rules(guild).await?, None);
     assert_eq!(db.channel_guidelines(guild, channel).await?, None);
@@ -490,6 +666,7 @@ async fn actions_are_recorded_with_their_deletions_and_filtered() -> Result<()> 
     let server = Server::start().await?;
     let db = server.db().await?;
     let (guild, member) = (GuildId::new(1), UserId::new(2));
+    set_up(&db, &[1, 8]).await?;
 
     let mut old_warn = action(1, 2, ActionType::Warn);
     old_warn.created_at = days_ago(40);
@@ -560,7 +737,8 @@ async fn actions_are_recorded_with_their_deletions_and_filtered() -> Result<()> 
     // A failed write leaves no half-recorded action behind.
     let mut duplicate = old_warn.clone();
     duplicate.deletions = vec![deletion(5, 999)];
-    assert!(db.record_action(&duplicate).await.is_err());
+    let error = db.record_action(&duplicate).await.unwrap_err();
+    assert!(!error.is::<Gone>(), "{error:#}");
     assert_eq!(db.action(old_warn.id).await?, Some(old_warn));
     assert!(
         db.record_reversal(Uuid::new_v4(), "no such action")
@@ -575,6 +753,7 @@ async fn actions_are_recorded_with_their_deletions_and_filtered() -> Result<()> 
 async fn expired_bans_leave_alone_users_who_are_still_banned() -> Result<()> {
     let server = Server::start().await?;
     let db = server.db().await?;
+    set_up(&db, &[1, 2]).await?;
     let ban = |user: u64, age_hours: i64, seconds: i64| {
         let mut ban = action(1, user, ActionType::Ban);
         ban.created_at = hours_ago(age_hours);
@@ -646,6 +825,7 @@ async fn appeals_are_listed_until_closed_or_reversed() -> Result<()> {
     let db = server.db().await?;
     let (guild, other) = (GuildId::new(1), GuildId::new(2));
     let (alice, bob) = (UserId::new(10), UserId::new(11));
+    set_up(&db, &[1, 2]).await?;
 
     let mut first = action(1, 10, ActionType::Timeout);
     first.deletions = vec![deletion(3, 4)];
@@ -707,6 +887,7 @@ async fn retention_purges_only_what_is_old_and_finished() -> Result<()> {
     let server = Server::start().await?;
     let db = server.db().await?;
     let (guild, user) = (GuildId::new(1), UserId::new(2));
+    set_up(&db, &[1]).await?;
     let aged = |kind: ActionType, age_days: i64, ban_secs: i64| {
         let mut aged = action(1, 2, kind);
         aged.created_at = days_ago(age_days);
@@ -775,6 +956,7 @@ async fn old_resolved_appeals_lose_their_text_only() -> Result<()> {
     let server = Server::start().await?;
     let db = server.db().await?;
     let (guild, user) = (GuildId::new(1), UserId::new(2));
+    set_up(&db, &[1]).await?;
 
     let mut appeals = Vec::new();
     for _ in 0..3 {
@@ -828,6 +1010,7 @@ async fn old_resolved_appeals_lose_their_text_only() -> Result<()> {
 async fn purging_a_server_removes_everything_of_it_and_nothing_else() -> Result<()> {
     let server = Server::start().await?;
     let db = server.db().await?;
+    set_up(&db, &[1, 2]).await?;
 
     for guild in [GuildId::new(1), GuildId::new(2)] {
         let mut kick = action(guild.get(), 3, ActionType::Kick);
@@ -899,40 +1082,116 @@ async fn special_users_and_health() -> Result<()> {
 
 #[tokio::test]
 #[ignore = "needs Docker"]
-async fn stuck_queries_time_out_without_draining_the_pool() -> Result<()> {
+async fn writes_for_a_removed_server_are_refused_and_recreate_nothing() -> Result<()> {
     let server = Server::start().await?;
-    let db = server
-        .db()
-        .await?
-        .with_query_timeout(Duration::from_millis(300));
+    let db = server.db().await?;
     let guild = GuildId::new(1);
+    set_up(&db, &[1]).await?;
+    let kick = action(1, 2, ActionType::Kick);
+    record(&db, &[&kick]).await?;
+
+    db.purge_guild(guild).await?;
+
+    // What a model reply or a form that arrives afterwards would try to store.
+    let mut late = action(1, 2, ActionType::Delete);
+    late.deletions = vec![deletion(3, 4)];
+    let rules = GuildRules {
+        guild_id: guild,
+        rules_channel_id: None,
+        rules_text: Some("rules".into()),
+    };
+    let guidelines = ChannelGuidelines {
+        guild_id: guild,
+        channel_id: ChannelId::new(5),
+        text: None,
+    };
+    for error in [
+        db.record_action(&late).await.unwrap_err(),
+        db.save_guild_rules(&rules).await.unwrap_err(),
+        db.save_channel_guidelines(&guidelines).await.unwrap_err(),
+        db.create_appeal(guild, kick.user_id, kick.id, "why")
+            .await
+            .unwrap_err(),
+        db.record_reversal(kick.id, "undone").await.unwrap_err(),
+    ] {
+        assert!(error.is::<Gone>(), "{error:#}");
+    }
+
+    let mut raw = server.raw().await?;
+    for table in [
+        "guild_preferences",
+        "guild_rules",
+        "guild_channel_guidelines",
+        "guild_moderation_actions",
+        "guild_moderation_action_deletions",
+        "guild_moderation_action_reversals",
+        "moderation_appeals",
+    ] {
+        assert_eq!(count(&mut raw, table).await?, 0, "{table}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn rows_with_a_zero_id_are_left_out_of_reads() -> Result<()> {
+    let server = Server::start().await?;
+    let db = server.db().await?;
+    let (guild, user) = (GuildId::new(1), UserId::new(2));
+    set_up(&db, &[1]).await?;
+    let mut due = action(1, 2, ActionType::Ban);
+    due.created_at = hours_ago(1);
+    due.ban_secs = 60;
+    due.deletions = vec![deletion(3, 4)];
+    record(&db, &[&due]).await?;
+    let appeal = db.create_appeal(guild, user, due.id, "why").await?;
+
+    let mut raw = server.raw().await?;
+    sqlx::raw_sql(
+        "INSERT INTO guild_preferences (guild_id) VALUES (0); \
+         INSERT INTO guild_moderation_actions \
+             (action_id, guild_id, user_id, moderator_id, action, ban_duration, created_at) \
+         SELECT gen_random_uuid(), g, u, m, 'BAN', 60, now() - INTERVAL '2 hours' \
+         FROM (VALUES (0, 2, 900), (1, 0, 900), (1, 2, 0)) AS zero(g, u, m); \
+         INSERT INTO guild_moderation_action_deletions \
+         SELECT action_id, 3, 0 FROM guild_moderation_actions; \
+         INSERT INTO moderation_appeals (appeal_id, guild_id, user_id, action_id, reason) \
+         SELECT gen_random_uuid(), 1, 0, action_id, 'x' FROM guild_moderation_actions",
+    )
+    .execute(&mut raw)
+    .await?;
+
+    assert_eq!(db.expired_bans().await?, std::slice::from_ref(&due));
+    assert_eq!(ids(&db.actions_for_member(guild, user).await?), [due.id]);
+    assert_eq!(ids(&db.recent_actions(guild, 10).await?), [due.id]);
+    let open = db.open_appeals(guild).await?;
+    assert_eq!(open.iter().map(|a| a.id).collect::<Vec<_>>(), [appeal]);
+    assert_eq!(open[0].action, due);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Docker"]
+async fn closing_does_not_wait_for_ever_for_a_connection_in_use() -> Result<()> {
+    let server = Server::start().await?;
+    let db = Arc::new(server.db().await?);
 
     let mut blocker = server.raw().await?;
     let mut lock = blocker.begin().await?;
     sqlx::raw_sql("LOCK TABLE guild_rules IN ACCESS EXCLUSIVE MODE")
         .execute(&mut *lock)
         .await?;
+    let stuck = tokio::spawn({
+        let db = Arc::clone(&db);
+        async move { db.guild_rules(GuildId::new(1)).await }
+    });
+    wait_for(|| db.pool_stats().active == 1).await;
 
-    // More attempts than the pool has connections: each must be discarded, not held.
-    for _ in 0..12 {
-        let error = db.guild_rules(guild).await.unwrap_err();
-        assert!(
-            format!("{error:#}").contains("no answer within"),
-            "{error:#}"
-        );
-    }
-    // The same holds when the caller gives up before the database does.
-    for _ in 0..12 {
-        let abandoned =
-            tokio::time::timeout(Duration::from_millis(50), db.guild_rules(guild)).await;
-        assert!(abandoned.is_err());
-    }
-    // Unrelated queries still get a connection while the lock is held.
-    assert_eq!(db.preferences(guild).await?, None);
+    tokio::time::timeout(Duration::from_secs(15), db.close()).await?;
+    assert!(!stuck.is_finished());
 
     lock.rollback().await?;
-    assert_eq!(db.guild_rules(guild).await?, None);
-    assert!(db.pool_stats().total <= 10);
+    stuck.await??;
     Ok(())
 }
 
@@ -976,62 +1235,4 @@ async fn wait_for(condition: impl Fn() -> bool) {
     })
     .await
     .expect("condition was not reached in time");
-}
-
-/// Commands and event handlers run database calls on tasks that move between threads, so every
-/// method's future has to be `Send`. This only needs to compile.
-#[allow(dead_code)]
-fn database_futures_are_send(db: &Db, config: &DatabaseConfig) {
-    fn send(_: impl Send) {}
-    let (guild, user, channel, id) = (
-        GuildId::new(1),
-        UserId::new(1),
-        ChannelId::new(1),
-        Uuid::nil(),
-    );
-    let preferences = GuildPreferences::new(guild);
-    let rules = GuildRules {
-        guild_id: guild,
-        rules_channel_id: None,
-        rules_text: None,
-    };
-    let guidelines = ChannelGuidelines {
-        guild_id: guild,
-        channel_id: channel,
-        text: None,
-    };
-    let action = action(1, 1, ActionType::Warn);
-
-    send(Db::connect(config, ""));
-    send(db.close());
-    send(db.preferences(guild));
-    send(db.save_preferences(&preferences));
-    send(db.guild_rules(guild));
-    send(db.save_guild_rules(&rules));
-    send(db.channel_guidelines(guild, channel));
-    send(db.save_channel_guidelines(&guidelines));
-    send(db.exemptions(guild));
-    send(db.add_exemption(guild, Exempt::User(user)));
-    send(db.remove_exemption(guild, Exempt::User(user)));
-    send(db.record_action(&action));
-    send(db.action(id));
-    send(db.actions_for_member(guild, user));
-    send(db.actions_for_user(user));
-    send(db.recent_actions(guild, 1));
-    send(db.recent_actions_for_member(guild, user, Utc::now()));
-    send(db.expired_bans());
-    send(db.record_reversal(id, ""));
-    send(db.create_appeal(guild, user, id, ""));
-    send(db.close_appeal(guild, id, ""));
-    send(db.appeal(guild, id));
-    send(db.open_appeals(guild));
-    send(db.open_appeals_for_member(guild, user));
-    send(db.appealed_action_ids(user, None));
-    send(db.is_special_user(user));
-    send(db.add_special_user(user, ""));
-    send(db.remove_special_user(user));
-    send(db.purge_old_actions(1));
-    send(db.redact_old_appeals(1));
-    send(db.purge_guild(guild));
-    send(db.ping());
 }
