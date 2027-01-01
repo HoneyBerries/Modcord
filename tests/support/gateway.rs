@@ -89,7 +89,11 @@ async fn serve(
         return;
     };
     let hello = json!({"op": OP_HELLO, "d": {"heartbeat_interval": HEARTBEAT_INTERVAL_MS}});
-    if socket.send(Frame::Text(hello.to_string())).await.is_err() {
+    if socket
+        .send(Frame::Text(hello.to_string().into()))
+        .await
+        .is_err()
+    {
         return;
     }
 
@@ -110,7 +114,7 @@ async fn serve(
                     }
                     Some(OP_HEARTBEAT) => {
                         let ack = json!({"op": OP_HEARTBEAT_ACK});
-                        if socket.send(Frame::Text(ack.to_string())).await.is_err() {
+                        if socket.send(Frame::Text(ack.to_string().into())).await.is_err() {
                             return;
                         }
                         acks.fetch_add(1, Ordering::SeqCst);
@@ -124,7 +128,7 @@ async fn serve(
                 };
                 sequence += 1;
                 let frame = json!({"op": OP_DISPATCH, "s": sequence, "t": name, "d": data});
-                if socket.send(Frame::Text(frame.to_string())).await.is_err() {
+                if socket.send(Frame::Text(frame.to_string().into())).await.is_err() {
                     return;
                 }
             }

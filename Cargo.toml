@@ -41,7 +41,7 @@ uuid = { version = "1", features = ["v4"] }
 [dev-dependencies]
 testcontainers-modules = { version = "0.16", features = ["postgres"] }
 testcontainers = "0.29"
-tokio-tungstenite = "0.21"
+tokio-tungstenite = "0.30"
 wiremock = "0.6"
 
 [lints.rust]
