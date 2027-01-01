@@ -3,9 +3,15 @@ name: Docker Image
 permissions:
   contents: read
 
+# The multi-architecture build is slow, so it does not run on every push
 on:
-  push:
+  # Only when a pull request changes how the image is built
   pull_request:
+    paths:
+      - Dockerfile
+      - .dockerignore
+      - build.rs
+      - .github/workflows/docker.yml
   workflow_dispatch:
   # Called by release.yml (with publish: true) to push the image to Docker Hub after a new release
   workflow_call:
@@ -26,7 +32,7 @@ jobs:
     permissions:
       contents: read
     env:
-      # Pushes, PRs and manual runs only build; just release.yml passes publish: true
+      # PRs and manual runs only build; just release.yml passes publish: true
       PUBLISH: ${{ inputs.publish == true }}
     steps:
       - uses: actions/checkout@v7
