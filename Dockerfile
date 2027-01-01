@@ -1,38 +1,54 @@
 # syntax=docker/dockerfile:1
 
-# ---- Build stage: compile the shadow JAR ----
-# The JAR is platform-independent, so build natively on the builder's platform
-# (fast) and only the small runtime stage below is built per target architecture
-FROM --platform=$BUILDPLATFORM eclipse-temurin:25-jdk-alpine AS build
+# ---- Build stage: compile the binary for the target architecture ----
+# The compiler runs on the builder's own architecture and cross-compiles for the target, which is
+# much faster than emulating the compiler under QEMU.
+FROM --platform=$BUILDPLATFORM rust:1-bookworm AS build
+ARG TARGETARCH
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu libc6-dev-arm64-cross \
+    && rm -rf /var/lib/apt/lists/*
+RUN case "$TARGETARCH" in \
+        amd64) echo x86_64-unknown-linux-gnu > /target-triple ;; \
+        arm64) echo aarch64-unknown-linux-gnu > /target-triple ;; \
+        *) echo "unsupported architecture: $TARGETARCH" >&2; exit 1 ;; \
+    esac \
+    && rustup target add "$(cat /target-triple)"
+ENV CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc \
+    CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc
+
 WORKDIR /src
-
-# Resolve dependencies first so this layer is cached until the build files change.
-COPY gradlew settings.gradle.kts build.gradle.kts gradle.properties versions.properties ./
-COPY gradle ./gradle
-RUN --mount=type=cache,target=/root/.gradle ./gradlew --no-daemon dependencies > /dev/null
-
+# Only what the build reads: migrations and resources are embedded in the binary.
+COPY Cargo.toml Cargo.lock build.rs ./
+COPY migrations ./migrations
+COPY resources ./resources
+COPY .env.example ./
 COPY src ./src
-RUN --mount=type=cache,target=/root/.gradle ./gradlew --no-daemon shadowJar -x test \
-    && cp build/libs/*-all.jar /tmp/modcord-build.jar
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/src/target \
+    cargo build --release --locked --target "$(cat /target-triple)" \
+    && cp "target/$(cat /target-triple)/release/modcord" /modcord
 
-# ---- Runtime stage: slim JRE, non-root ----
-FROM eclipse-temurin:25-jre-alpine
-RUN addgroup -S modcord && adduser -S -G modcord modcord
+# ---- Runtime stage: slim Debian, CA certificates for the LLM and Discord, non-root ----
+FROM debian:bookworm-slim
+# The LLM client verifies TLS against the system certificate store.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates \
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd --system modcord \
+    && useradd --system --gid modcord --home-dir /modcord modcord
 
-# The app resolves ./config relative to the working directory.
+# The bot resolves config/ and logs/ relative to the working directory.
 WORKDIR /modcord
-COPY --from=build /tmp/modcord-build.jar /modcord/Modcord.jar
+COPY --from=build /modcord /modcord/modcord
 RUN mkdir -p /modcord/config /modcord/logs && chown -R modcord:modcord /modcord
 
 USER modcord
 
-# Mount a volume at /modcord/config: missing app_config.yml / system_prompt.md are
-# seeded from the defaults bundled in the JAR on first start.
+# Mount a volume at /modcord/config: missing app_config.yml, system_prompt.md and .env.example are
+# written from the defaults compiled into the binary on first start.
 VOLUME ["/modcord/config"]
-
-# Default GC/heap settings. Override with -e JAVA_OPTS=...
-ENV JAVA_OPTS="-Xms512m -Xmx512m -XX:+UseG1GC -XX:MaxGCPauseMillis=200 -XX:+ParallelRefProcEnabled -Dfile.encoding=UTF-8"
 
 # Secrets (DISCORD_BOT_TOKEN, OPENAI_API_KEY, POSTGRES_DB_PASSWORD) are NOT baked in;
 # pass them at runtime (--env-file / compose env_file / secrets manager).
-ENTRYPOINT ["sh", "-c", "exec java $JAVA_OPTS -jar /modcord/Modcord.jar"]
+ENTRYPOINT ["/modcord/modcord"]
