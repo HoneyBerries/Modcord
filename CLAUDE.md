@@ -44,7 +44,7 @@ which `ai::prompt` fills in per server.
 
 Modcord is an AI-powered Discord moderation bot. It is written in Rust (edition 2024) with serenity and
 poise for Discord, sqlx for PostgreSQL, and async-openai for the model. The Java bot it replaced is
-released as v3.12.4; its Liquibase changelogs are now `migrations/`.
+released as v3.12.5; its Liquibase changelogs are now `migrations/`.
 
 ### Startup (`src/main.rs`)
 

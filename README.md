@@ -220,12 +220,13 @@ builds there.
 
 ## Rolling back to the Java release
 
-The Java release is `v3.12.4`. Rolling back is safe because the database is already at
+The Java release is `v3.12.5`. Rolling back is safe because the database is already at
 Liquibase changelog v23, which is the schema the Rust bot uses. The Rust bot adds no schema
 changes, so the Java bot still works against the same database.
 
 Rolling back to Java is a manual step. The release workflow cannot redeploy a Java version
-(3.x), and its automatic rollback only returns to the previous Rust version.
+(3.x). Its automatic rollback returns to whatever ran before the deploy: the Java bot on the first
+Rust deploy, and the previous Rust version after that.
 
 **On the VM.** The first Rust deploy keeps the Java launcher as `~/Modcord/run.sh.java`, and the
 Java jar is left at `~/Modcord/Modcord.jar`. To go back, use the steps in
@@ -280,7 +281,7 @@ the service must run under start-stop-daemon: remove `supervisor="supervise-daem
 **With Docker.** Check out the Java tag and rebuild from it:
 
 ```bash
-git checkout v3.12.4
+git checkout v3.12.5
 docker compose up -d --build
 ```
 
