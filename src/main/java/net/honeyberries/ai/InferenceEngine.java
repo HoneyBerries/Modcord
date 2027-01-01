@@ -144,10 +144,10 @@ public class InferenceEngine {
         });
 
         StringBuilder text = new StringBuilder();
-        for (ResponseOutputMessage message : response.output().stream()
+        for (ResponseOutputMessage message : response.output().orElse(List.of()).stream()
                 .flatMap(item -> item.message().stream())
                 .toList()) {
-            for (ResponseOutputMessage.Content content : message.content()) {
+            for (ResponseOutputMessage.Content content : message.content().orElse(List.of())) {
                 content.refusal().ifPresent(refusal -> {
                     throw new OpenAIException("LLM refused the request: " + refusal.refusal());
                 });
