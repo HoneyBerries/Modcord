@@ -1,0 +1,66 @@
+name: Rust
+
+permissions:
+  contents: read
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+  workflow_call:
+
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --check
+
+      # --locked here too, or clippy would quietly update a stale Cargo.lock before the tests see it
+      - name: Lint
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+      # Includes the tests that need Docker. The live model test skips itself here.
+      - name: Test
+        run: cargo test --locked -- --include-ignored
+
+  live-llm:
+    # Not on pull_request: a branch with a pull request would pay for the same commit twice
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      # Without this the test would skip itself and the job would pass having tested nothing
+      - name: Require the API key
+        env:
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+        run: |
+          if [ -z "$OPENAI_API_KEY" ]; then
+            echo "::error::The OPENAI_API_KEY secret is not set"
+            exit 1
+          fi
+
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      # Built without the key, so that dependencies' build scripts never see it
+      - name: Build the live test
+        run: cargo test --locked --test live_llm --no-run
+
+      - name: Ask the configured model
+        env:
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          MODCORD_LIVE_LLM: "1"
+        run: cargo test --locked --test live_llm -- --include-ignored --nocapture
