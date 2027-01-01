@@ -14,6 +14,11 @@ on:
         required: false
         type: string
 
+# Two pushes must not release or deploy at the same time. A run that is waiting is not cancelled.
+concurrency:
+  group: modcord-release
+  cancel-in-progress: false
+
 jobs:
   checks:
     uses: ./.github/workflows/rust.yml
@@ -66,10 +71,12 @@ jobs:
             echo "Release v$VERSION is new"
           fi
 
+  # Only the Linux binaries, which the deploy needs. The macOS and Windows binaries come after the
+  # release (see desktop), so a problem with them cannot hold up a release or a deploy.
   build:
     needs: plan
     if: needs.plan.outputs.new == 'true'
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-latest
     timeout-minutes: 60
     permissions:
       contents: read
@@ -80,10 +87,90 @@ jobs:
           # The deploy job picks the Linux binaries by these two names
           - target: x86_64-unknown-linux-musl
             arch: x86_64
-            os: ubuntu-latest
           - target: aarch64-unknown-linux-musl
             arch: aarch64
-            os: ubuntu-latest
+    env:
+      VERSION: ${{ needs.plan.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      # cross builds inside a container with the musl toolchain for the target
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cross
+
+      - name: Build a static Linux binary
+        run: cross build --release --locked --target ${{ matrix.target }}
+
+      - name: Check that the binary is static
+        run: |
+          BINARY="target/${{ matrix.target }}/release/modcord"
+          if ! file "$BINARY" | grep -E 'statically linked|static-pie linked'; then
+            echo "::error::$BINARY is not statically linked"
+            exit 1
+          fi
+
+      - name: Name the binary after the release
+        run: |
+          mkdir -p dist
+          cp "target/${{ matrix.target }}/release/modcord" "dist/modcord-$VERSION-${{ matrix.arch }}"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: linux-${{ matrix.arch }}
+          path: dist/modcord-${{ env.VERSION }}-${{ matrix.arch }}
+          if-no-files-found: error
+
+  release:
+    needs: [plan, build]
+    if: needs.plan.outputs.new == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.plan.outputs.version }}
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          pattern: linux-*
+          path: dist
+          merge-multiple: true
+
+      - name: Checksums
+        working-directory: dist
+        run: sha256sum "modcord-$VERSION-"* > "modcord-$VERSION-SHA256SUMS"
+
+      - name: Create Release
+        uses: ncipollo/release-action@v1
+        with:
+          tag: v${{ env.VERSION }}
+          name: Release ${{ env.VERSION }}
+          artifacts: 'dist/modcord-*'
+          draft: false
+          prerelease: false
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+  # Runs once the release exists, so a failure here leaves the Linux release and deploy unaffected.
+  # Each machine uploads its own binary and a checksum file for it.
+  desktop:
+    needs: [plan, release]
+    if: needs.plan.outputs.new == 'true'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    permissions:
+      contents: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
           - target: aarch64-apple-darwin
             arch: macos-aarch64
             os: macos-latest
@@ -109,69 +196,29 @@ jobs:
         with:
           key: ${{ matrix.target }}
 
-      # cross builds inside a container with the musl toolchain for the target
-      - uses: taiki-e/install-action@v2
-        if: runner.os == 'Linux'
-        with:
-          tool: cross
-
-      - name: Build a static Linux binary
-        if: runner.os == 'Linux'
-        run: cross build --release --locked --target ${{ matrix.target }}
-
       - name: Build the macOS or Windows binary
-        if: runner.os != 'Linux'
         run: cargo build --release --locked --target ${{ matrix.target }}
 
-      - name: Check that the binary is static
-        if: runner.os == 'Linux'
-        run: |
-          BINARY="target/${{ matrix.target }}/release/modcord"
-          if ! file "$BINARY" | grep -E 'statically linked|static-pie linked'; then
-            echo "::error::$BINARY is not statically linked"
-            exit 1
-          fi
-
-      - name: Name the binary after the release
+      - name: Name the binary and write its checksum
         shell: bash
         run: |
           mkdir -p dist
-          cp "target/${{ matrix.target }}/release/modcord${{ matrix.extension }}" "dist/modcord-$VERSION-${{ matrix.arch }}${{ matrix.extension }}"
+          NAME="modcord-$VERSION-${{ matrix.arch }}${{ matrix.extension }}"
+          cp "target/${{ matrix.target }}/release/modcord${{ matrix.extension }}" "dist/$NAME"
+          cd dist
+          if command -v sha256sum > /dev/null; then
+            sha256sum "$NAME" > "$NAME.sha256"
+          else
+            shasum -a 256 "$NAME" > "$NAME.sha256"
+          fi
 
-      - uses: actions/upload-artifact@v7
-        with:
-          name: modcord-${{ matrix.arch }}
-          path: dist/modcord-${{ env.VERSION }}-${{ matrix.arch }}${{ matrix.extension }}
-          if-no-files-found: error
-
-  release:
-    needs: [plan, build]
-    if: needs.plan.outputs.new == 'true'
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    env:
-      VERSION: ${{ needs.plan.outputs.version }}
-    steps:
-      - uses: actions/download-artifact@v7
-        with:
-          pattern: modcord-*
-          path: dist
-          merge-multiple: true
-
-      - name: Checksums
-        working-directory: dist
-        run: sha256sum "modcord-$VERSION-"* > "modcord-$VERSION-SHA256SUMS"
-
-      - name: Create Release
-        uses: ncipollo/release-action@v1
-        with:
-          tag: v${{ env.VERSION }}
-          name: Release ${{ env.VERSION }}
-          artifacts: 'dist/modcord-*'
-          draft: false
-          prerelease: false
-          token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Upload the binary and its checksum to the release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          cd dist
+          gh release upload "v$VERSION" "modcord-$VERSION-${{ matrix.arch }}${{ matrix.extension }}" "modcord-$VERSION-${{ matrix.arch }}${{ matrix.extension }}.sha256" --repo "$GITHUB_REPOSITORY"
 
   docker:
     # Only for a release made by this run: a deploy of an old release does not republish its image
@@ -187,11 +234,12 @@ jobs:
   deploy:
     needs: [plan, release]
     # Runs after a new release, or for a manual run that deploys an existing one. A push that
-    # publishes nothing deploys nothing.
+    # publishes nothing deploys nothing. Does not wait for the desktop job.
     if: >-
       always() && needs.plan.result == 'success' &&
       (needs.release.result == 'success' || (needs.release.result == 'skipped' && github.event_name == 'workflow_dispatch'))
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     permissions:
       contents: read
     env:
@@ -199,11 +247,14 @@ jobs:
       HOST: modcordgay.tailfb2424.ts.net
       VM_USER: modcorduser
     steps:
-      - name: Download the release binaries
+      - name: Download the Linux release binaries
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh release download "v$VERSION" --repo "$GITHUB_REPOSITORY" --pattern "modcord-$VERSION-*" --dir dist
+          gh release download "v$VERSION" --repo "$GITHUB_REPOSITORY" \
+            --pattern "modcord-$VERSION-x86_64" \
+            --pattern "modcord-$VERSION-aarch64" \
+            --pattern "modcord-$VERSION-SHA256SUMS" --dir dist
           cd dist
           sha256sum -c --ignore-missing "modcord-$VERSION-SHA256SUMS"
 
@@ -235,7 +286,8 @@ jobs:
       - name: Copy the binary to the VM
         run: scp -o StrictHostKeyChecking=accept-new "dist/modcord-$VERSION-$ARCH" "$VM_USER@$HOST:Modcord/modcord-$VERSION"
 
-      # Keeps the Java jar and its launcher, so the previous release can be restored (see README).
+      # Stops the old bot, starts the new one, and rolls back to the previous launcher and binary
+      # if it does not report ready. The VM runs this as a shell script, so it must stay POSIX sh.
       - name: Replace the service binary and restart
         run: |
           ssh "$VM_USER@$HOST" sh -s -- "$VERSION" <<'REMOTE'
@@ -247,28 +299,197 @@ jobs:
             exit 1
           fi
           chmod 755 "modcord-$version"
-          if grep -q 'java' run.sh && [ ! -e run.sh.java ]; then
+
+          # The old Java launcher is kept once, so the manual rollback in the README can restore it.
+          if [ -f run.sh ] && grep -q 'java' run.sh && [ ! -e run.sh.java ]; then
             cp -p run.sh run.sh.java
+          fi
+
+          # Matches the bot itself (the Rust binary, or the Java jar)
+          BOT_PATTERN='(^|/)modcord( |$)|Modcord\.jar'
+          # Also matches the launcher script, which must be gone too or it would start the bot again
+          ANY_PATTERN='(^|/)modcord( |$)|Modcord\.jar|run\.sh'
+
+          bot_running() {
+            pgrep -f "$BOT_PATTERN" > /dev/null 2>&1
+          }
+
+          any_running() {
+            pgrep -f "$ANY_PATTERN" > /dev/null 2>&1
+          }
+
+          # Stops the service and waits until no Modcord process is left. Returns 1 if one still runs.
+          stop_bot() {
+            sudo rc-service modcord stop < /dev/null > /dev/null 2>&1 || true
+            # OpenRC gives up after about 5 s, and it may stop only the launcher, so the bot is asked to stop
+            # directly. Java and the Rust bot can need more than 10 s to shut down.
+            if any_running; then
+              pkill -TERM -f "$ANY_PATTERN" 2>/dev/null || true
+            fi
+            waited=0
+            while any_running; do
+              if [ "$waited" -ge 90 ]; then
+                echo "Modcord did not exit within 90 s; sending SIGKILL" >&2
+                pkill -KILL -f "$ANY_PATTERN" 2>/dev/null || true
+                sleep 2
+                break
+              fi
+              sleep 1
+              waited=$((waited + 1))
+            done
+            # Clears the state OpenRC keeps for a service that was stopped outside its control
+            sudo rc-service modcord zap < /dev/null > /dev/null 2>&1 || true
+            if any_running; then
+              echo "Modcord is still running and could not be stopped" >&2
+              return 1
+            fi
+            return 0
+          }
+
+          # Starts the service and waits for the bot to create logs/ready, then checks it is still alive.
+          start_and_check() {
+            rm -f logs/ready
+            if ! sudo rc-service modcord start < /dev/null; then
+              echo "rc-service could not start Modcord" >&2
+              return 1
+            fi
+            waited=0
+            while [ ! -f logs/ready ]; do
+              if [ "$waited" -ge 90 ]; then
+                echo "Modcord did not report ready within 90 s" >&2
+                return 1
+              fi
+              sleep 1
+              waited=$((waited + 1))
+            done
+            sleep 5
+            if ! bot_running; then
+              echo "Modcord stopped shortly after it reported ready" >&2
+              return 1
+            fi
+            return 0
+          }
+
+          # Starts the previous launcher and binary again. Java never writes logs/ready, so only liveness counts.
+          rollback() {
+            echo "Deploy of $version failed; rolling back to the previous version" >&2
+            if ! stop_bot; then
+              echo "ROLLBACK FAILED: the new Modcord could not be stopped, so the previous version was not started" >&2
+              return 1
+            fi
+            if [ ! -f run.sh.previous ]; then
+              echo "ROLLBACK FAILED: no previous launcher was saved" >&2
+              return 1
+            fi
+            cp -p run.sh.previous run.sh.rollback
+            mv -f run.sh.rollback run.sh
+            if [ -f modcord.previous ]; then
+              cp -p modcord.previous modcord.rollback
+              mv -f modcord.rollback modcord
+            elif [ -f modcord ]; then
+              mv -f modcord "modcord-$version.failed"
+            fi
+            rm -f logs/ready
+            if ! sudo rc-service modcord start < /dev/null; then
+              echo "ROLLBACK FAILED: rc-service could not start the previous version" >&2
+              return 1
+            fi
+            sleep 5
+            if ! bot_running; then
+              echo "ROLLBACK FAILED: the previous version is not running after the restart" >&2
+              return 1
+            fi
+            echo "Rolled back: the previous version is running again" >&2
+            return 0
+          }
+
+          stop_bot || { echo "Deploy of $version stopped: the old Modcord did not exit; nothing was replaced" >&2; exit 1; }
+
+          # Saves what is running now, so that a failed deploy can restore it exactly
+          if [ -f run.sh ]; then
+            cp -p run.sh run.sh.previous
           fi
           if [ -f modcord ]; then
             cp -p modcord modcord.previous
+          else
+            rm -f modcord.previous
           fi
-          sudo rc-service modcord stop || true
+
           mv -f "modcord-$version" modcord
           cat > run.sh.new <<'LAUNCHER'
           #!/bin/sh
-          # Started by the modcord OpenRC service. The bot reads .env and config/ from this directory.
+          # Started by the modcord OpenRC service. Runs ./modcord from this directory (the bot reads .env and
+          # config/ from here) and starts it again if it exits on its own. TERM or INT sent to this script is
+          # passed to the bot, and the script then exits too.
           cd "$(dirname "$0")" || exit 1
-          exec ./modcord
+
+          child=
+          sleeper=
+          stop=0
+
+          on_signal() {
+            stop=1
+            if [ -n "$child" ]; then
+              kill -"$1" "$child" 2>/dev/null || true
+            fi
+            if [ -n "$sleeper" ]; then
+              kill "$sleeper" 2>/dev/null || true
+            fi
+          }
+          trap 'on_signal TERM' TERM
+          trap 'on_signal INT' INT
+
+          # Seconds to wait before a restart. Doubles after each restart, up to 600, and goes back to 10
+          # after a run that lasted longer than 10 minutes.
+          delay=10
+          while [ "$stop" -eq 0 ]; do
+            started=$(date +%s)
+            ./modcord &
+            child=$!
+            if [ "$stop" -eq 1 ]; then
+              kill -TERM "$child" 2>/dev/null || true
+            fi
+            status=0
+            wait "$child" || status=$?
+            # wait returns early when a signal arrives, so keep waiting until the bot has really gone
+            while kill -0 "$child" 2>/dev/null; do
+              wait "$child" || status=$?
+            done
+            child=
+            if [ "$stop" -eq 1 ]; then
+              break
+            fi
+
+            ran=$(($(date +%s) - started))
+            if [ "$ran" -gt 600 ]; then
+              delay=10
+            fi
+            echo "modcord exited with status $status after ${ran}s; restarting in ${delay}s" >&2
+            sleep "$delay" &
+            sleeper=$!
+            if [ "$stop" -eq 1 ]; then
+              kill "$sleeper" 2>/dev/null || true
+            fi
+            wait "$sleeper" 2>/dev/null || true
+            sleeper=
+            if [ "$stop" -eq 1 ]; then
+              break
+            fi
+            delay=$((delay * 2))
+            if [ "$delay" -gt 600 ]; then
+              delay=600
+            fi
+          done
+          exit 0
           LAUNCHER
           chmod 755 run.sh.new
-          mv run.sh.new run.sh
-          sudo rc-service modcord start
-          sleep 10
-          if sudo rc-service modcord status > /dev/null 2>&1; then
-            echo "Modcord $version is running"
-          else
-            echo "Modcord failed to start; the previous binary is in modcord.previous" >&2
-            exit 1
+          mv -f run.sh.new run.sh
+
+          if start_and_check; then
+            echo "Modcord $version is running and ready"
+            exit 0
           fi
+          rollback || true
+          echo "Deploy of Modcord $version failed (see above)" >&2
+          exit 1
           REMOTE

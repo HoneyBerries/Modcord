@@ -121,7 +121,8 @@ Each job skips its run with a warning if the database does not answer a ping.
   reply parsing (`parser`), the system prompt (`prompt`), and checks on the reply (`validate`)
 - `src/moderation/`: queues, pipeline, batch collection, execution, rollback
 - `src/discord/`: client setup, events, content rendering, embeds, onboarding, permissions
-- `src/commands/`: slash commands, buttons, menus and modals, one module per group
+- `src/commands/`: slash commands, buttons, menus and modals, one module per group. Special users pass every
+  permission check, except that `/mod` still applies the role hierarchy check to them (`check_hierarchy`).
 - `src/tasks.rs`: background jobs
 
 ## Conventions
@@ -150,8 +151,12 @@ Each job skips its run with a warning if the database does not answer a ping.
   request; `live-llm` and `discord-smoke` on pushes and manual runs only. `workflow_call` with
   `checks_only` lets `release.yml` run just the checks.
 - `.github/workflows/release.yml`: runs on pushes to `main`. The version is `version` in `Cargo.toml`. A new
-  version gets a release with static musl Linux binaries, macOS and Windows binaries, a Docker image, and a deploy to the VM. A manual run with
-  a `version` input deploys that existing release and publishes nothing.
+  version gets a release with the static musl Linux binaries and their checksums, then a Docker image and a deploy
+  to the VM. The macOS and Windows binaries are built after the release and uploaded to it, so they cannot block the
+  Linux release or deploy. A manual run with a `version` input deploys that existing release and publishes nothing.
+  Only one run releases or deploys at a time (`concurrency`, not cancelled).
+- The release workflow cannot redeploy a Java version (3.x): those releases have only the Java jar. Roll back to
+  Java by hand (see README, "Rolling back to the Java release").
 - `.github/workflows/docker.yml`: builds the multi-architecture image; it publishes only when `release.yml`
   calls it with `publish: true`.
 
@@ -161,14 +166,22 @@ Bump `version` in `Cargo.toml` to ship. Pushes without a bump publish and deploy
 
 - `ssh ModcordVPS` (host modcordgay.tailfb2424.ts.net, user modcorduser, Alpine Linux + OpenRC, passwordless
   sudo). The service is `modcord`: `sudo rc-service modcord start|stop|status`. OpenRC starts `~/Modcord/run.sh`,
-  which changes to the bot's directory and `exec`s `./modcord`.
+  which changes to the bot's directory and runs `./modcord` in a restart loop (see the deploy notes below). Whether
+  OpenRC uses start-stop-daemon or supervise-daemon is not recorded here; the deploy works with either.
 - Files in `~/Modcord`: `modcord` (the current Rust binary), `modcord.previous` (the binary before the last
   deploy), `run.sh` and `run.sh.java` (the Java launcher, kept for rollback), `Modcord.jar` (the Java jar, kept
   for rollback), `config/app_config.yml`, `.env`, `logs/latest.log`. It is not a git checkout.
 - stderr goes to `/var/log/modcord.err`.
 - Deploys come only from `release.yml`. The deploy picks the binary that matches the VM's architecture
-  (`uname -m`), uploads it, keeps the old binary, rewrites `run.sh`, restarts the service and checks that it
-  came up.
+  (`uname -m`), uploads it, stops the old bot and waits until no process is left (SIGKILL after 90 s), keeps the
+  old binary and launcher, rewrites `run.sh`, and starts the service. It then waits up to 90 s for the bot to
+  create `logs/ready` and checks it is still alive 5 s later. If that fails it stops the new bot, restores the
+  previous `run.sh` and binary, starts them, and exits 1. The remote script runs under the VM's `sh` (busybox), so
+  it must stay POSIX. Its tests are not in the repository: the deploy was checked by hand with fake `rc-service`
+  and bot binaries in an Alpine container.
+- The generated `run.sh` is a POSIX sh supervisor: it runs `./modcord`, forwards TERM and INT, and restarts the bot
+  after a delay (10 s, doubling to 600 s; back to 10 s after a run over 10 minutes). Do not write the word "java" in
+  it, because the deploy uses that word to recognise the Java launcher.
 - The VM's `config/` is separate from the repository. Apply a config change there by hand, after a backup.
 - The production database is Azure PostgreSQL. Its password is only in the VM's `.env`. `psql` is installed
   on the VM. Query it read-only.

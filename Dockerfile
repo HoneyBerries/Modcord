@@ -34,11 +34,13 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=private \
 # ---- Runtime stage: slim Debian, CA certificates for the LLM and Discord, non-root ----
 FROM debian:bookworm-slim
 # The LLM client verifies TLS against the system certificate store.
+# The uid/gid are pinned to the ones the Java image (Alpine adduser -S) used, 100:101, so the
+# config and logs named volumes of an existing install stay writable after the switch.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates \
     && rm -rf /var/lib/apt/lists/* \
-    && groupadd --system modcord \
-    && useradd --system --gid modcord --home-dir /modcord modcord
+    && groupadd --system --gid 101 modcord \
+    && useradd --system --uid 100 --gid modcord --home-dir /modcord --no-create-home modcord
 
 # The bot resolves config/ and logs/ relative to the working directory.
 WORKDIR /modcord

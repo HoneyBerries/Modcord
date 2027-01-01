@@ -121,7 +121,9 @@ MODCORD_LIVE_LLM=1 OPENAI_API_KEY=... cargo test --test live_llm -- --include-ig
 ## Commands
 
 Commands are Discord slash commands. Permissions are checked in the bot, and a special user
-(listed in the `special_users` table) passes every check.
+(listed in the `special_users` table) passes every permission check. The exception is `/mod`,
+which still applies the role hierarchy check to special users: it refuses a moderation that the
+role order does not allow, whoever asks.
 
 | Command | Who can use it | What it does |
 | --- | --- | --- |
@@ -165,21 +167,31 @@ model or Discord.
 
 The version is the `version` field in `Cargo.toml`.
 
-- A push to `main` with a new version creates the release `v<version>`. It attaches binaries with
-  checksums and pushes the Docker image `honeyberries/modcord` (the version tag and `latest`, for
-  amd64 and arm64). The binaries are:
+- A push to `main` with a new version creates the release `v<version>`. The Linux binaries and
+  `modcord-<version>-SHA256SUMS` are attached first, then the Docker image `honeyberries/modcord`
+  is pushed (the version tag and `latest`, for amd64 and arm64). The binaries are:
   - Linux, static (musl): `x86_64` and `aarch64`
   - macOS: `macos-aarch64` (Apple silicon) and `macos-x86_64` (Intel)
   - Windows: `windows-x86_64.exe`
+- The macOS and Windows binaries are built after the release exists and are added to it with
+  their own `.sha256` files. They are not needed by the deploy, so a failure there leaves the
+  Linux release and the deploy intact; rerun the failed job to add them.
 - The macOS and Windows binaries are not code-signed, so both systems warn before running a
   downloaded one. Run a binary from the folder that holds `.env`.
 - Each release is deployed to the production VM. The binary for the VM's architecture is
-  uploaded and the `modcord` service is restarted. The deploy fails if the service does not
-  come up.
+  uploaded and the `modcord` service is restarted. The deploy does not trust the process alone:
+  the bot creates `logs/ready` once it has connected and registered its commands. The deploy
+  waits up to 90 s for that file, then checks the process is still alive a few seconds later.
+- If the health check fails, the deploy rolls back automatically: it stops the new bot, restores
+  the previous launcher (`run.sh`) and binary (`modcord.previous`), starts them again and exits
+  with an error. The log says whether the rollback worked.
+- The service's `run.sh` restarts the bot if it exits on its own, waiting 10 s and then
+  doubling the wait up to 600 s. The wait starts again after a run of more than 10 minutes.
 - Nothing is deployed unless the version is new, except for a manual run.
 - Deploy an existing release by hand: run the `Create Release` workflow with the `version`
   input (for example `4.0.0`, without the `v`). A manual run with a version does not create a
-  release.
+  release. The workflow cannot deploy a Java release (3.x): those releases have only the Java
+  jar, so use the manual rollback below instead.
 
 `.github/workflows/docker.yml` builds the Docker image. It also runs on every push, but only
 builds there.
@@ -190,6 +202,9 @@ The Java release is `v3.12.4`. Rolling back is safe because the database is alre
 Liquibase changelog v23, which is the schema the Rust bot uses. The Rust bot adds no schema
 changes, so the Java bot still works against the same database.
 
+Rolling back to Java is a manual step. The release workflow cannot redeploy a Java version
+(3.x), and its automatic rollback only returns to the previous Rust version.
+
 **On the VM.** The first Rust deploy keeps the Java launcher as `~/Modcord/run.sh.java`, and the
 Java jar is left at `~/Modcord/Modcord.jar`. To go back:
 
@@ -197,9 +212,14 @@ Java jar is left at `~/Modcord/Modcord.jar`. To go back:
 ssh ModcordVPS
 cd ~/Modcord
 sudo rc-service modcord stop
+# If the bot is still running after stop (OpenRC gives up after about 5 s), wait until it exits
+pgrep -f '(^|/)modcord( |$)|Modcord\.jar|run\.sh' || echo stopped
 cp run.sh.java run.sh
 sudo rc-service modcord start
 ```
+
+The Java launcher does not restart the bot, and the Java bot never creates `logs/ready`, so
+check its log instead of the ready file after a start.
 
 **With Docker.** Check out the Java tag and rebuild from it:
 
