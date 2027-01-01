@@ -24,8 +24,10 @@ COPY migrations ./migrations
 COPY resources ./resources
 COPY .env.example ./
 COPY src ./src
-RUN --mount=type=cache,target=/usr/local/cargo/registry \
-    --mount=type=cache,target=/src/target \
+# The two platforms build at the same time. "private" stops them writing into one cache together,
+# which fails with "File exists" while Cargo unpacks crates.
+RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=private \
+    --mount=type=cache,target=/src/target,sharing=private \
     cargo build --release --locked --target "$(cat /target-triple)" \
     && cp "target/$(cat /target-triple)/release/modcord" /modcord
 
