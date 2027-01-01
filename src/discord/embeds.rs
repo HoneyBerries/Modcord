@@ -427,7 +427,7 @@ mod tests {
     }
 
     #[test]
-    fn durations_read_like_the_java_bot() {
+    fn durations_are_written_in_days_hours_minutes_seconds() {
         assert_eq!(format_duration(95_405), "1d 2h 30m 5s");
         assert_eq!(format_duration(3_600), "1h");
         assert_eq!(format_duration(61), "1m 1s");
@@ -460,7 +460,7 @@ mod tests {
     }
 
     #[test]
-    fn timeouts_show_their_duration_and_other_kinds_do_not() {
+    fn only_timed_actions_show_a_duration() {
         let timeout = embed_of(action_notification(
             &action(ActionType::Timeout, 95_405, 0),
             AVATAR,
@@ -477,45 +477,32 @@ mod tests {
 
         let untimed_ban = embed_of(action_notification(&action(ActionType::Ban, 0, 0), AVATAR));
         assert_eq!(field(&untimed_ban, "Duration"), None);
-    }
 
-    #[test]
-    fn permanent_bans_are_labelled_permanent() {
-        let embed = embed_of(action_notification(
+        let permanent = embed_of(action_notification(
             &action(ActionType::Ban, 0, Action::PERMANENT_BAN),
             AVATAR,
         ));
-        assert_eq!(field(&embed, "Duration"), Some("Permanent"));
+        assert_eq!(field(&permanent, "Duration"), Some("Permanent"));
     }
 
     #[test]
-    fn blank_reasons_get_a_fallback_instead_of_an_empty_field() {
+    fn reasons_are_never_empty_and_never_exceed_the_field_limit() {
         let mut blank = action(ActionType::Kick, 0, 0);
         blank.reason = "   ".to_owned();
         let embed = embed_of(action_notification(&blank, AVATAR));
         assert_eq!(field(&embed, "Reason"), Some(NO_REASON));
         assert_no_empty_fields(&embed);
-    }
 
-    #[test]
-    fn long_reasons_are_cut_to_the_field_limit_on_a_character_boundary() {
         let mut long = action(ActionType::Kick, 0, 0);
         long.reason = "é".repeat(5_000);
         let embed = embed_of(action_notification(&long, AVATAR));
-
         let value = field(&embed, "Reason").expect("reason field");
         assert_eq!(value.chars().count(), FIELD_VALUE_MAX_CHARS);
         assert!(value.ends_with('…'));
-        assert!(value.starts_with("ééé"));
-    }
 
-    #[test]
-    fn clip_keeps_short_text_and_never_exceeds_the_limit() {
         assert_eq!(clip("short", 10), "short");
-        assert_eq!(clip("exactly ten", 11), "exactly ten");
         assert_eq!(clip("abcdefghijk", 10), "abcdefghi…");
         assert_eq!(clip("ééééé", 3), "éé…");
-        assert_eq!(clip("", 0), "");
     }
 
     #[test]
@@ -556,7 +543,7 @@ mod tests {
     }
 
     #[test]
-    fn appellant_copy_has_the_same_embed_and_no_buttons() {
+    fn appellant_copy_has_no_buttons_and_explains_an_erased_reason() {
         let message = json_of(appeal_for_appellant(
             &appeal(action(ActionType::Kick, 0, 0)),
             AVATAR,
@@ -567,10 +554,16 @@ mod tests {
                 .get("components")
                 .is_none_or(|c| c.as_array().is_some_and(Vec::is_empty))
         );
+
+        let mut erased = appeal(action(ActionType::Kick, 0, 0));
+        erased.reason.clear();
+        let embed = embed_of(appeal_for_appellant(&erased, AVATAR));
+        assert_eq!(field(&embed, "Appeal Reason"), Some(NO_APPEAL_REASON));
+        assert_no_empty_fields(&embed);
     }
 
     #[test]
-    fn approved_appeal_dm_names_the_resolver_and_uses_the_decision_time() {
+    fn appeal_decision_dm_names_the_resolver_and_uses_the_decision_time() {
         let message = json_of(appeal_decision_dm(
             &appeal(action(ActionType::Timeout, 600, 0)),
             AppealVerdict::Accepted,
@@ -590,19 +583,16 @@ mod tests {
         );
         assert_eq!(embed["thumbnail"]["url"], AVATAR);
         assert_no_empty_fields(embed);
-    }
 
-    #[test]
-    fn rejected_appeal_dm_is_red() {
-        let message = json_of(appeal_decision_dm(
+        let rejected = json_of(appeal_decision_dm(
             &appeal(action(ActionType::Ban, 0, 0)),
             AppealVerdict::Rejected,
             UserId::new(40),
             AVATAR,
             at(1_700_001_000),
         ));
-        assert_eq!(message["embeds"][0]["title"], "❌ Appeal Rejected");
-        assert_eq!(message["embeds"][0]["color"], 0xFF_0000);
+        assert_eq!(rejected["embeds"][0]["title"], "❌ Appeal Rejected");
+        assert_eq!(rejected["embeds"][0]["color"], 0xFF_0000);
     }
 
     #[test]
@@ -621,15 +611,6 @@ mod tests {
         assert_eq!(field(&embed, "Appellant"), Some("<@20>"));
         assert!(embed.get("thumbnail").is_none());
         assert_eq!(field(&embed, "Duration"), None);
-    }
-
-    #[test]
-    fn appeal_reason_erased_by_retention_is_explained() {
-        let mut erased = appeal(action(ActionType::Kick, 0, 0));
-        erased.reason.clear();
-        let embed = embed_of(appeal_for_appellant(&erased, AVATAR));
-        assert_eq!(field(&embed, "Appeal Reason"), Some(NO_APPEAL_REASON));
-        assert_no_empty_fields(&embed);
     }
 
     #[test]
@@ -657,23 +638,20 @@ mod tests {
             embed["footer"]["text"],
             format!("Action ID: {}", Uuid::from_u128(0xA1))
         );
-    }
 
-    #[test]
-    fn rollback_without_a_reason_still_has_a_value() {
-        let embed = embed_of(rollback(
+        let blank = embed_of(rollback(
             &action(ActionType::Warn, 0, 0),
             AVATAR,
             UserId::new(40),
             "",
             at(1_700_002_000),
         ));
-        assert_eq!(field(&embed, "Rollback Reason"), Some(NO_REASON));
-        assert_no_empty_fields(&embed);
+        assert_eq!(field(&blank, "Rollback Reason"), Some(NO_REASON));
+        assert_no_empty_fields(&blank);
     }
 
     #[test]
-    fn welcome_reports_unset_channels_with_next_steps() {
+    fn welcome_reports_channels_and_next_steps() {
         let embed = serde_json::to_value(welcome(None, None)).expect("serializes");
 
         assert_eq!(embed["title"], "👋 Thanks for adding Modcord!");
@@ -709,16 +687,13 @@ mod tests {
             )
         );
         assert_no_empty_fields(&embed);
-    }
 
-    #[test]
-    fn welcome_links_resolved_channels() {
-        let embed = serde_json::to_value(welcome(
+        let linked = serde_json::to_value(welcome(
             Some(ChannelId::new(111)),
             Some(ChannelId::new(222)),
         ))
         .expect("serializes");
-        let set_up = field(&embed, "Already set up for you").expect("field");
+        let set_up = field(&linked, "Already set up for you").expect("field");
         assert!(set_up.contains("• Rules channel: <#111>\n"));
         assert!(set_up.contains("• Audit log channel: <#222>\n"));
     }

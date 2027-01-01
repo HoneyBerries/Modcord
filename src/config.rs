@@ -524,15 +524,6 @@ mod tests {
     }
 
     #[test]
-    fn a_config_written_for_the_java_bot_still_loads() {
-        let yaml = with_line(
-            "url",
-            "url: \"jdbc:postgresql://h:5432/db?connectTimeout=5&socketTimeout=30&tcpKeepAlive=true\"",
-        );
-        assert!(parse(&yaml).unwrap().database.url.starts_with("jdbc:"));
-    }
-
-    #[test]
     fn invalid_settings_name_the_key() {
         for (key, replacement) in [
             ("url", "url: \"mysql://h/db\""),
@@ -570,30 +561,43 @@ mod tests {
     }
 
     #[test]
-    fn zero_is_allowed_where_it_switches_context_off() {
-        let config = parse(&with_line(
+    fn accepted_settings_are_normalised() {
+        let jdbc = "url: \"jdbc:postgresql://h:5432/db?connectTimeout=5&tcpKeepAlive=true\"";
+        assert!(
+            parse(&with_line("url", jdbc))
+                .unwrap()
+                .database
+                .url
+                .starts_with("jdbc:")
+        );
+
+        // Zero switches history context off; the queue window may be fractional.
+        let zero = with_line(
             "num_history_context_messages",
             "num_history_context_messages: 0",
-        ))
-        .unwrap();
-        assert_eq!(config.moderation.history_context_messages, 0);
-    }
+        );
+        assert_eq!(parse(&zero).unwrap().moderation.history_context_messages, 0);
+        let fractional = with_line("queue_duration", "queue_duration: 0.25");
+        assert_eq!(
+            parse(&fractional).unwrap().moderation.queue_duration,
+            Duration::from_millis(250)
+        );
 
-    #[test]
-    fn queue_duration_may_be_fractional() {
-        let config = parse(&with_line("queue_duration", "queue_duration: 0.25")).unwrap();
-        assert_eq!(config.moderation.queue_duration, Duration::from_millis(250));
-    }
-
-    #[test]
-    fn optional_settings_have_defaults_and_floors() {
-        let yaml = with_line(
+        let floors = with_line(
             "queue_duration",
             "queue_duration: 1\n  max_queue_size_per_guild: 0\n  discord_request_timeout: -3",
         );
-        let moderation = parse(&yaml).unwrap().moderation;
+        let moderation = parse(&floors).unwrap().moderation;
         assert_eq!(moderation.max_queue_size_per_guild, 1);
         assert_eq!(moderation.discord_request_timeout, Duration::from_secs(1));
+
+        for replacement in ["reasoning_effort:", "reasoning_effort: \"  \""] {
+            let config = parse(&with_line("reasoning_effort", replacement)).unwrap();
+            assert_eq!(config.ai.reasoning_effort, None, "{replacement}");
+        }
+
+        let slash = with_line("base_url", "base_url: \"http://llm:8000/v1/\"");
+        assert_eq!(parse(&slash).unwrap().ai.base_url, "http://llm:8000/v1");
     }
 
     #[test]
@@ -615,34 +619,6 @@ mod tests {
     }
 
     #[test]
-    fn blank_reasoning_effort_is_omitted() {
-        for replacement in ["reasoning_effort:", "reasoning_effort: \"  \""] {
-            let config = parse(&with_line("reasoning_effort", replacement)).unwrap();
-            assert_eq!(config.ai.reasoning_effort, None, "{replacement}");
-        }
-    }
-
-    #[test]
-    fn trailing_slash_is_removed_from_the_endpoint() {
-        let config = parse(&with_line("base_url", "base_url: \"http://llm:8000/v1/\"")).unwrap();
-        assert_eq!(config.ai.base_url, "http://llm:8000/v1");
-    }
-
-    #[test]
-    fn environment_overrides_the_database_settings() {
-        let env = env(
-            &[
-                ("DB_URL", "postgresql://file/db"),
-                ("DB_USERNAME", "someone"),
-            ],
-            &[("DB_URL", "postgresql://process/db")],
-        );
-        let config = Config::parse(DEFAULT_CONFIG, "prompt".into(), &env).unwrap();
-        assert_eq!(config.database.url, "postgresql://process/db");
-        assert_eq!(config.database.username, "someone");
-    }
-
-    #[test]
     fn the_process_environment_wins_and_blank_values_fall_through() {
         let env = env(
             &[("A", "file"), ("B", "file"), ("C", "file"), ("E", "")],
@@ -654,6 +630,17 @@ mod tests {
         assert_eq!(env.get("D"), Some("process"));
         assert_eq!(env.get("E"), None);
         assert_eq!(env.get("F"), None);
+
+        let db = self::env(
+            &[
+                ("DB_URL", "postgresql://file/db"),
+                ("DB_USERNAME", "someone"),
+            ],
+            &[("DB_URL", "postgresql://process/db")],
+        );
+        let config = Config::parse(DEFAULT_CONFIG, "prompt".into(), &db).unwrap();
+        assert_eq!(config.database.url, "postgresql://process/db");
+        assert_eq!(config.database.username, "someone");
     }
 
     #[test]
