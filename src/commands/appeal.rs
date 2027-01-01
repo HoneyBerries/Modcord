@@ -797,28 +797,19 @@ mod tests {
     }
 
     #[test]
-    fn a_label_names_the_kind_and_reason_in_a_server() {
-        let ban = action(ActionType::Ban, 1, "spam");
-        assert_eq!(option_label(&ban, Some("Home"), false), "BAN — spam");
-    }
-
-    #[test]
-    fn a_label_in_a_dm_names_the_server() {
-        let timeout = action(ActionType::Timeout, 1, "spam");
+    fn a_label_names_the_kind_and_where_it_came_from() {
+        let label =
+            |kind, server: Option<&str>, dm| option_label(&action(kind, 1, "spam"), server, dm);
+        assert_eq!(label(ActionType::Ban, Some("Home"), false), "BAN — spam");
         assert_eq!(
-            option_label(&timeout, Some("Home"), true),
+            label(ActionType::Timeout, Some("Home"), true),
             "TIMEOUT (from Home — spam)"
         );
+        assert_eq!(label(ActionType::Kick, None, true), "KICK (DM)");
     }
 
     #[test]
-    fn a_label_for_an_unknown_server_says_dm() {
-        let kick = action(ActionType::Kick, 1, "spam");
-        assert_eq!(option_label(&kick, None, true), "KICK (DM)");
-    }
-
-    #[test]
-    fn a_long_reason_is_cut_and_a_label_never_exceeds_the_limit() {
+    fn labels_are_cut_by_characters_and_never_exceed_the_limit() {
         let ban = action(ActionType::Ban, 1, &"r".repeat(200));
         let label = option_label(&ban, Some(&"g".repeat(200)), true);
         assert!(label.chars().count() <= MAX_LABEL_CHARS);
@@ -833,10 +824,7 @@ mod tests {
             short.chars().count(),
             "BAN — ".chars().count() + MAX_REASON_PREVIEW_CHARS
         );
-    }
 
-    #[test]
-    fn shortening_counts_characters_not_bytes() {
         assert_eq!(shorten("abcdef", 6), "abcdef");
         assert_eq!(shorten("abcdef", 4), "a...");
         assert_eq!(shorten("ééééé", 4), "é...");
@@ -872,20 +860,12 @@ mod tests {
         };
         assert_eq!(reason_of(&form("  I was wrong  ")), Some("I was wrong"));
         assert_eq!(reason_of(&form("   ")), None);
-    }
 
-    #[test]
-    fn a_modal_without_the_reason_input_has_no_reason() {
-        let rows: Vec<ActionRow> = serde_json::from_value(serde_json::json!([{
+        let other: Vec<ActionRow> = serde_json::from_value(serde_json::json!([{
             "type": 1,
-            "components": [{
-                "type": 4,
-                "custom_id": "other",
-                "style": 2,
-                "value": "text",
-            }]
+            "components": [{"type": 4, "custom_id": "other", "style": 2, "value": "text"}]
         }]))
         .expect("a well-formed form row");
-        assert_eq!(reason_of(&rows), None);
+        assert_eq!(reason_of(&other), None);
     }
 }

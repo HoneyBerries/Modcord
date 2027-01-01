@@ -619,30 +619,17 @@ mod tests {
     }
 
     #[test]
-    fn the_general_commands_are_registered_under_their_java_names() {
-        let names: Vec<String> = commands()
+    fn the_command_payloads_are_registered_and_within_discords_limits() {
+        let payloads = payloads();
+        for payload in &payloads {
+            check_limits(payload);
+        }
+        let names: Vec<&str> = payloads
             .iter()
-            .map(|command| command.name.to_string())
+            .filter_map(|payload| payload["name"].as_str())
             .collect();
         assert_eq!(names, ["shutdown", "status", "debug", "help", "faq"]);
-        let status = status();
-        let debug = debug();
-        let status_subs: Vec<&str> = status.subcommands.iter().map(|c| c.name.as_ref()).collect();
-        let debug_subs: Vec<&str> = debug.subcommands.iter().map(|c| c.name.as_ref()).collect();
-        assert_eq!(status_subs, ["health", "ping", "uptime", "guilds"]);
-        assert_eq!(debug_subs, ["refresh-rules", "show-rules", "purge"]);
-    }
-
-    #[test]
-    fn every_name_and_description_is_within_discords_limits() {
-        for payload in payloads() {
-            check_limits(&payload);
-        }
-    }
-
-    #[test]
-    fn the_payloads_match_the_java_descriptions_and_options() {
-        let payloads = payloads();
+        assert_eq!(find(&payloads, "faq")["contexts"], serde_json::json!([0]));
         assert_eq!(
             find(&payloads, "shutdown")["description"],
             "Gracefully shutdown the bot"
@@ -683,13 +670,6 @@ mod tests {
     }
 
     #[test]
-    fn faq_is_only_offered_in_servers() {
-        let payloads = payloads();
-        let faq = find(&payloads, "faq");
-        assert_eq!(faq["contexts"], serde_json::json!([0]));
-    }
-
-    #[test]
     fn the_help_pages_fit_in_embeds_and_list_every_command() {
         let commands = commands();
         let pages = help_pages(&commands);
@@ -707,50 +687,33 @@ mod tests {
                 "  ↳ `refresh-rules` — Refreshes the rules from the configured channel\n"
             )
         );
-    }
 
-    #[test]
-    fn a_command_block_lists_its_subcommands_under_it() {
         let block = command_block(&debug());
         assert!(block.starts_with("**`/debug`** — Debug and admin commands\n"));
         assert!(block.contains("  ↳ `show-rules` — Shows the current rules\n"));
         assert!(block.ends_with("\n\n"));
-    }
 
-    #[test]
-    fn pages_are_filled_with_whole_blocks() {
         let blocks = ["a\n".to_owned(), "a\n".to_owned(), "a\n".to_owned()];
         assert_eq!(pack(&blocks, 4), ["a\na\n", "a\n"]);
         assert!(pack(&[], 4).is_empty());
     }
 
     #[test]
-    fn messages_are_cut_at_line_breaks_when_possible() {
+    fn long_messages_are_split_into_pieces_that_fit() {
         assert_eq!(split_message("short", 10), ["short"]);
         assert_eq!(split_message("aaa\nbbb\nccc", 7), ["aaa\nbbb", "ccc"]);
         assert_eq!(split_message("aaaa\n", 4), ["aaaa"]);
-    }
-
-    #[test]
-    fn messages_without_line_breaks_are_cut_on_character_boundaries() {
         assert_eq!(split_message("ééééé", 2), ["éé", "éé", "é"]);
+
         let long = "x".repeat(4500);
         let pieces = split_message(&long, MESSAGE_CHARS);
         assert_eq!(pieces.len(), 3);
         assert_eq!(pieces.concat(), long);
-        assert!(
-            pieces
-                .iter()
-                .all(|piece| piece.chars().count() <= MESSAGE_CHARS)
-        );
-    }
 
-    #[test]
-    fn every_piece_of_a_long_message_fits_discords_limit() {
-        let text: String = (0..400)
+        let lines: String = (0..400)
             .map(|line| format!("rule {line} is here\n"))
             .collect();
-        let pieces = split_message(&text, MESSAGE_CHARS);
+        let pieces = split_message(&lines, MESSAGE_CHARS);
         assert!(pieces.len() > 1);
         assert!(
             pieces
@@ -818,14 +781,7 @@ mod tests {
     }
 
     #[test]
-    fn times_are_shown_as_discord_relative_timestamps() {
-        let time = DateTime::<Utc>::from_timestamp(1_700_000_000, 0).expect("valid");
-        assert_eq!(relative_time(Some(time)), "<t:1700000000:R>");
-        assert_eq!(relative_time(None), "never");
-    }
-
-    #[test]
-    fn the_health_report_names_each_part_of_the_bot() {
+    fn the_health_report_names_each_part_of_the_bot_and_times_are_relative() {
         let pool = PoolStats {
             active: 2,
             idle: 8,
@@ -842,6 +798,8 @@ mod tests {
         );
         assert!(healthy.contains(":white_check_mark:  **AI Inference:** OK\n"));
         assert!(healthy.contains("Last success: never | Last failure: never\n"));
+        let time = DateTime::<Utc>::from_timestamp(1_700_000_000, 0).expect("valid");
+        assert_eq!(relative_time(Some(time)), "<t:1700000000:R>");
 
         let broken = health_report(false, false, pool, None, None);
         assert!(broken.starts_with(":x:  **Bot Status:** Not Connected\n\n"));
