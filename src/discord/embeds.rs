@@ -57,6 +57,11 @@ pub enum AppealVerdict {
 
 /// The notification for a moderation action, sent to the target by DM and to the audit log.
 pub fn action_notification(action: &Action, target_avatar: &str) -> CreateMessage {
+    CreateMessage::new().embed(action_embed(action, target_avatar))
+}
+
+/// The same notice as an embed, for replies that show several actions in turn.
+pub fn action_embed(action: &Action, target_avatar: &str) -> CreateEmbed {
     let embed = CreateEmbed::new()
         .title(title(format!(
             "{} {} Issued",
@@ -70,7 +75,7 @@ pub fn action_notification(action: &Action, target_avatar: &str) -> CreateMessag
         .field("Reason", reason_value(&action.reason, NO_REASON), false)
         .thumbnail(target_avatar)
         .footer(footer(format!("Action ID: {}", action.id)));
-    CreateMessage::new().embed(duration_field(embed, action, "Duration", EXPIRES))
+    duration_field(embed, action, "Duration", EXPIRES)
 }
 
 /// The appeal notification for moderators, with Accept and Reject buttons.
