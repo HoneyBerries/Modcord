@@ -8,7 +8,7 @@
 
 mod support;
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use chrono::{DateTime, TimeDelta, Utc};
@@ -20,6 +20,8 @@ use wiremock::ResponseTemplate;
 use support::discord::{
     self, ALICE, AUDIT, BOB, BOT, CHARLIE, DM, GENERAL, GUILD, MANAGE_GUILD, MODERATOR,
 };
+
+const ADMINISTRATOR: u64 = 0x8;
 use support::{Call, Harness, Stored, decision, eventually, model_reply, set_up_preferences};
 
 fn alice() -> Value {
@@ -262,8 +264,14 @@ async fn an_excluded_user_is_never_shown_to_the_model() -> Result<()> {
         !inputs[0].contains("excluded words"),
         "an excluded user's message is not shown"
     );
-    let stored = harness.stored_actions(GUILD).await?;
-    assert_eq!(stored, [guild_action("WARN", BOB, "rule breaking", 0, 0)]);
+    // The model is called before the action is stored, so the store is waited for.
+    let expected = guild_action("WARN", BOB, "rule breaking", 0, 0);
+    let stored = eventually("the warning to be stored", || async {
+        let stored = harness.stored_actions(GUILD).await.ok()?;
+        (stored.len() == 1).then_some(stored)
+    })
+    .await;
+    assert_eq!(stored, [expected]);
     harness.shutdown().await
 }
 
@@ -438,4 +446,253 @@ fn stored_action() -> Action {
         ban_secs: 0,
         deletions: Vec::new(),
     }
+}
+
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn shutdown_does_not_wait_for_a_model_call_to_answer() -> Result<()> {
+    let harness = Harness::start().await?;
+    harness.save_preferences(&set_up_preferences(true)).await?;
+    harness
+        .model_answers(
+            model_reply(json!([decision(ALICE, "ban", "raid")])).set_delay(Duration::from_secs(60)),
+            None,
+        )
+        .await;
+
+    harness.say(3_001, GENERAL, &alice(), "join my raid");
+    eventually("the model to be asked", || async {
+        (harness.model_calls().await >= 1).then_some(())
+    })
+    .await;
+
+    let stopping = Instant::now();
+    harness.shutdown().await?;
+    assert!(
+        stopping.elapsed() < Duration::from_secs(5),
+        "shutdown waited {:?} for the model",
+        stopping.elapsed()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn a_test_run_makes_no_changes_beyond_the_command_registration() -> Result<()> {
+    let harness = Harness::start_with(true).await?;
+    harness.save_preferences(&set_up_preferences(true)).await?;
+    harness
+        .model_answers(model_reply(json!([decision(ALICE, "ban", "raid")])), None)
+        .await;
+
+    let mark = harness.mark().await;
+    harness.say(3_001, GENERAL, &alice(), "join my raid");
+    // Well past the queue window, in which a normal run would have asked the model.
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+
+    assert_eq!(
+        harness.model_calls().await,
+        0,
+        "a test run does not moderate"
+    );
+    assert!(harness.mutations_since(mark).await.is_empty());
+    assert!(harness.stored_actions(GUILD).await?.is_empty());
+    harness.shutdown().await
+}
+
+/// Waits until the bot has sent a message containing `text` since `mark`, and returns the calls so far.
+async fn replied_with(harness: &Harness, mark: usize, text: &str) -> Vec<Call> {
+    eventually(&format!("a reply containing {text:?}"), || async {
+        let calls = harness.mutations_since(mark).await;
+        calls
+            .iter()
+            .any(|call| {
+                call.body["content"]
+                    .as_str()
+                    .is_some_and(|content| content.contains(text))
+            })
+            .then_some(calls)
+    })
+    .await
+}
+
+fn banned_alice() -> Action {
+    Action {
+        kind: ActionType::Ban,
+        ban_secs: 0,
+        ..stored_action()
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn accepting_and_rejecting_at_once_leaves_one_outcome() -> Result<()> {
+    let harness = Harness::start().await?;
+    harness.save_preferences(&set_up_preferences(true)).await?;
+    let action = banned_alice();
+    harness.app.db.record_action(&action).await?;
+    let appeal = harness
+        .app
+        .db
+        .create_appeal(GUILD.into(), ALICE.into(), action.id, "it was a mistake")
+        .await?
+        .expect("the appeal is stored");
+
+    let admin = discord::member(MODERATOR, "Moderator", &[], ADMINISTRATOR);
+    let panel = discord::message(
+        7_001,
+        AUDIT,
+        &discord::user(BOT, "modcord-test", true),
+        "appeal",
+        Utc::now(),
+    );
+    let mark = harness.mark().await;
+    harness.interact(discord::button_press(
+        6_001,
+        &admin,
+        &format!("appeal:accept:{appeal}"),
+        &panel,
+    ));
+    harness.interact(discord::button_press(
+        6_002,
+        &admin,
+        &format!("appeal:reject:{appeal}"),
+        &panel,
+    ));
+
+    // Each press ends with a follow-up message, and the one that won sends its follow-up last.
+    let calls = eventually("both presses to be answered", || async {
+        let calls = harness.mutations_since(mark).await;
+        (follow_ups(&calls).len() >= 2).then_some(calls)
+    })
+    .await;
+    let replies = follow_ups(&calls);
+    let accepted = harness.app.db.action_reversed(action.id).await?;
+
+    assert_eq!(
+        replies
+            .iter()
+            .filter(|text| text.contains("already been resolved"))
+            .count(),
+        1,
+        "exactly one press loses: {replies:?}"
+    );
+    assert_eq!(
+        accepted,
+        replies.iter().any(|text| text.contains("Appeal accepted.")),
+        "the reversal is recorded exactly when the appeal was accepted: {replies:?}"
+    );
+    let unbans = calls
+        .iter()
+        .filter(|call| {
+            call.method == "DELETE" && call.path == format!("/api/v10/guilds/{GUILD}/bans/{ALICE}")
+        })
+        .count();
+    assert_eq!(unbans, usize::from(accepted));
+    assert!(harness.app.db.open_appeals(GUILD.into()).await?.is_empty());
+    harness.shutdown().await
+}
+
+/// The texts of the follow-up messages the bot posted, in order.
+fn follow_ups(calls: &[Call]) -> Vec<String> {
+    calls
+        .iter()
+        .filter(|call| call.method == "POST" && call.path.starts_with("/api/v10/webhooks/"))
+        .filter_map(|call| call.body["content"].as_str().map(str::to_owned))
+        .collect()
+}
+
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn an_appeal_on_a_reversed_action_is_refused() -> Result<()> {
+    let harness = Harness::start().await?;
+    harness.save_preferences(&set_up_preferences(true)).await?;
+    let action = banned_alice();
+    harness.app.db.record_action(&action).await?;
+    harness
+        .app
+        .db
+        .record_reversal(action.id, "rolled back")
+        .await?;
+
+    let mark = harness.mark().await;
+    harness.interact(discord::appeal_form(
+        6_001,
+        &discord::member(ALICE, "Alice", &[], 0),
+        &format!("appeal:submit:{}", action.id),
+        "please",
+    ));
+    replied_with(&harness, mark, "already reversed").await;
+
+    assert!(harness.app.db.open_appeals(GUILD.into()).await?.is_empty());
+    harness.shutdown().await
+}
+
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn an_admin_can_close_an_open_appeal_whose_action_was_reversed() -> Result<()> {
+    let harness = Harness::start().await?;
+    harness.save_preferences(&set_up_preferences(true)).await?;
+    let action = banned_alice();
+    harness.app.db.record_action(&action).await?;
+    let appeal = harness
+        .app
+        .db
+        .create_appeal(GUILD.into(), ALICE.into(), action.id, "please")
+        .await?
+        .expect("the appeal is stored");
+    // An appeal left open by an earlier release, whose action was reversed without closing it.
+    sqlx::query(
+        "INSERT INTO guild_moderation_action_reversals (action_id, reason) VALUES ($1, 'old')",
+    )
+    .bind(action.id)
+    .execute(&mut harness.connection().await?)
+    .await?;
+
+    let admin = discord::member(MODERATOR, "Moderator", &[], ADMINISTRATOR);
+    let panel = discord::message(
+        7_001,
+        AUDIT,
+        &discord::user(BOT, "modcord-test", true),
+        "appeal",
+        Utc::now(),
+    );
+    let mark = harness.mark().await;
+    harness.interact(discord::button_press(
+        6_001,
+        &admin,
+        &format!("appeal:reject:{appeal}"),
+        &panel,
+    ));
+    replied_with(&harness, mark, "Appeal rejected.").await;
+
+    assert!(harness.app.db.open_appeals(GUILD.into()).await?.is_empty());
+    harness.shutdown().await
+}
+
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn a_purge_whose_replacement_cannot_be_created_deletes_nothing() -> Result<()> {
+    // The fake Discord has no route for creating a channel, so the replacement is refused.
+    let harness = Harness::start().await?;
+    let admin = discord::member(MODERATOR, "Moderator", &[], MANAGE_GUILD);
+
+    let mark = harness.mark().await;
+    harness.interact(discord::debug_purge(6_001, &admin, GENERAL));
+    let calls = replied_with(&harness, mark, "Nothing was deleted").await;
+
+    let created = format!("POST /api/v10/guilds/{GUILD}/channels");
+    assert!(
+        lines(&calls).contains(&created),
+        "the replacement was tried first: {:?}",
+        lines(&calls)
+    );
+    assert!(
+        calls
+            .iter()
+            .all(|call| !(call.method == "DELETE" && call.path.starts_with("/api/v10/channels/"))),
+        "the channel must not be deleted: {:?}",
+        lines(&calls)
+    );
+    harness.shutdown().await
 }

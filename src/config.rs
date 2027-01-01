@@ -90,11 +90,17 @@ impl Env {
     }
 }
 
+/// Editors on Windows often save a byte order mark at the start of a file. It is not part of the
+/// contents, so it is dropped.
+fn without_bom(text: &str) -> &str {
+    text.strip_prefix('\u{feff}').unwrap_or(text)
+}
+
 /// Reads `.env` the way the Java bot did, so that existing files keep their meaning. In particular
 /// `$` is an ordinary character: database passwords often contain it.
 fn parse_env_file(text: &str) -> Result<HashMap<String, String>> {
     let mut values = HashMap::new();
-    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let text = without_bom(text);
     for (number, line) in text.lines().enumerate() {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') {
@@ -222,9 +228,11 @@ pub struct AiConfig {
 
 impl Config {
     pub fn load(base: &Path, env: &Env) -> Result<Self> {
-        let read = |name: &str| {
+        let read = |name: &str| -> Result<String> {
             let path = base.join(name);
-            fs::read_to_string(&path).with_context(|| format!("failed to read {}", path.display()))
+            let text = fs::read_to_string(&path)
+                .with_context(|| format!("failed to read {}", path.display()))?;
+            Ok(without_bom(&text).to_owned())
         };
         let yaml = read(CONFIG_FILE)?;
         let system_prompt = read(SYSTEM_PROMPT_FILE)?;
@@ -483,6 +491,24 @@ mod tests {
         fs::write(&path, "my own prompt").unwrap();
         create_missing_files(base.path()).unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), "my own prompt");
+    }
+
+    #[test]
+    fn a_byte_order_mark_at_the_start_of_any_settings_file_is_ignored() {
+        let base = TempDir::new();
+        create_missing_files(base.path()).unwrap();
+        for name in [CONFIG_FILE, SYSTEM_PROMPT_FILE] {
+            let path = base.path().join(name);
+            let text = fs::read_to_string(&path).unwrap();
+            fs::write(&path, format!("\u{feff}{text}")).unwrap();
+        }
+        let config = Config::load(base.path(), &env(&[], &[])).unwrap();
+        assert!(config.system_prompt.contains("<|SERVER_RULES_INJECT|>"));
+        assert!(!config.system_prompt.starts_with('\u{feff}'));
+        assert_eq!(config.moderation.queue_duration, Duration::from_secs(30));
+
+        let env_file = parse_env_file("\u{feff}DISCORD_BOT_TOKEN=abc\n").unwrap();
+        assert_eq!(env_file["DISCORD_BOT_TOKEN"], "abc");
     }
 
     #[test]

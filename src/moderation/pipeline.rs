@@ -98,9 +98,18 @@ async fn run(app: &App, ctx: &Context, guild: GuildId, batch: &[ChatMessage]) ->
         return false;
     }
 
-    let actions = match decide(app, ctx, guild, &preferences, batch).await {
-        Ok(actions) => actions,
-        Err(error) => {
+    // Shutdown abandons the model call. The batch is dropped, as the queues are at shutdown anyway.
+    let decided = tokio::select! {
+        () = app.shutdown.cancelled() => None,
+        decided = decide(app, ctx, guild, &preferences, batch) => Some(decided),
+    };
+    let actions = match decided {
+        None => {
+            info!(guild = %guild, messages = batch.len(), "shutdown came during moderation, so this batch is dropped");
+            return true;
+        }
+        Some(Ok(actions)) => actions,
+        Some(Err(error)) => {
             error!(guild = %guild, messages = batch.len(), "moderation failed, so this batch is dropped: {error:#}");
             return true;
         }

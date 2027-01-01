@@ -39,32 +39,57 @@ macro_rules! select_pending_appeals {
 }
 
 impl Db {
-    /// Fails with [`Gone`](super::Gone) if the action or its server is no longer stored.
+    /// Fails with [`Gone`](super::Gone) if the action or its server is no longer stored. Returns `None`
+    /// if the action has been reversed, in which case nothing is stored. The check and the insert are
+    /// one statement, so a reversal cannot slip in between them.
     pub async fn create_appeal(
         &self,
         guild: GuildId,
         user: UserId,
         action_id: Uuid,
         reason: &str,
-    ) -> Result<Uuid> {
+    ) -> Result<Option<Uuid>> {
         let appeal_id = Uuid::new_v4();
         self.run("create an appeal", async |connection| {
-            sqlx::query(
+            let stored: Option<Uuid> = sqlx::query_scalar(
                 "INSERT INTO moderation_appeals (appeal_id, guild_id, user_id, action_id, reason) \
-                 VALUES ($1, $2, $3, $4, $5)",
+                 SELECT $1::UUID, $2::BIGINT, $3::BIGINT, $4::UUID, $5::TEXT \
+                 WHERE NOT EXISTS (SELECT 1 FROM guild_moderation_action_reversals r \
+                                   WHERE r.action_id = $4::UUID) \
+                 RETURNING appeal_id",
             )
             .bind(appeal_id)
             .bind(i64::from(guild))
             .bind(i64::from(user))
             .bind(action_id)
             .bind(reason)
-            .execute(connection)
+            .fetch_optional(connection)
             .await?;
-            Ok(appeal_id)
+            Ok(stored)
         })
         .await
     }
 
+    /// Opens an appeal again. Used when accepting it could not be carried out.
+    pub async fn reopen_appeal(&self, guild: GuildId, appeal_id: Uuid) -> Result<bool> {
+        self.run("reopen an appeal", async |connection| {
+            let reopened = sqlx::query(
+                "UPDATE moderation_appeals \
+                 SET is_open = TRUE, resolution_note = NULL, resolved_at = NULL \
+                 WHERE appeal_id = $1 AND guild_id = $2 AND NOT is_open",
+            )
+            .bind(appeal_id)
+            .bind(i64::from(guild))
+            .execute(connection)
+            .await?;
+            Ok(reopened.rows_affected() > 0)
+        })
+        .await
+    }
+
+    /// Closes an open appeal. This is also how a moderator claims an appeal: of two callers closing
+    /// the same appeal, only one gets `true`.
+    ///
     /// Returns `false` if the server has no open appeal with this id.
     pub async fn close_appeal(&self, guild: GuildId, appeal_id: Uuid, note: &str) -> Result<bool> {
         self.run("close an appeal", async |connection| {

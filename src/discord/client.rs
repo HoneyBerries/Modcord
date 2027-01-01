@@ -141,7 +141,9 @@ async fn setup(
     framework: &Framework<Data, Error>,
 ) -> Result<Data> {
     let tasks_started = Arc::new(AtomicBool::new(false));
-    start_tasks_later(&app, ctx.clone(), Arc::clone(&tasks_started));
+    if !app.run_test {
+        start_tasks_later(&app, ctx.clone(), Arc::clone(&tasks_started));
+    }
 
     // Registering an empty list would delete the commands the bot already has.
     let commands = builtins::create_application_commands(&framework.options().commands);
@@ -291,6 +293,10 @@ fn on_event<'a>(
 ) -> BoxFuture<'a, Result<(), Error>> {
     Box::pin(async move {
         let data = framework.user_data;
+        // `--runtest` only registers the commands, so nothing that arrives afterwards is handled.
+        if data.app.run_test {
+            return Ok(());
+        }
         match event {
             FullEvent::CacheReady { .. } => {
                 start_tasks_once(&data.app, &data.tasks_started, framework.serenity_context);

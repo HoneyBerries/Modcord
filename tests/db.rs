@@ -834,12 +834,14 @@ async fn appeals_are_listed_until_closed_or_reversed() -> Result<()> {
     let elsewhere = action(2, 10, ActionType::Ban);
     record(&db, &[&first, &second, &undone, &elsewhere]).await?;
 
-    let by_alice = db
-        .create_appeal(guild, alice, first.id, "it was a joke")
-        .await?;
-    let by_bob = db.create_appeal(guild, bob, second.id, "sorry").await?;
-    let moot = db.create_appeal(guild, alice, undone.id, "please").await?;
-    let abroad = db.create_appeal(other, alice, elsewhere.id, "hm").await?;
+    let by_alice = stored(
+        db.create_appeal(guild, alice, first.id, "it was a joke")
+            .await?,
+    );
+    let by_bob = stored(db.create_appeal(guild, bob, second.id, "sorry").await?);
+    let moot = stored(db.create_appeal(guild, alice, undone.id, "please").await?);
+    let abroad = stored(db.create_appeal(other, alice, elsewhere.id, "hm").await?);
+    // Reversing the action closes the appeal about it, so it is no longer listed.
     db.record_reversal(undone.id, "rolled back").await?;
 
     let open = db.open_appeals(guild).await?;
@@ -856,11 +858,11 @@ async fn appeals_are_listed_until_closed_or_reversed() -> Result<()> {
 
     assert_eq!(
         db.appealed_action_ids(alice, Some(guild)).await?,
-        [first.id, undone.id].into()
+        [first.id].into()
     );
     assert_eq!(
         db.appealed_action_ids(alice, None).await?,
-        [first.id, undone.id, elsewhere.id].into()
+        [first.id, elsewhere.id].into()
     );
 
     // Appeals are only visible to, and closable by, their own server.
@@ -874,10 +876,54 @@ async fn appeals_are_listed_until_closed_or_reversed() -> Result<()> {
     // A closed or moot appeal can still be looked up.
     assert!(db.appeal(guild, by_alice).await?.is_some());
     assert!(db.appeal(guild, moot).await?.is_some());
-    assert_eq!(
-        db.appealed_action_ids(alice, Some(guild)).await?,
-        [undone.id].into()
-    );
+    assert!(db.appealed_action_ids(alice, Some(guild)).await?.is_empty());
+    Ok(())
+}
+
+/// Returns the id of an appeal that was stored.
+fn stored(appeal: Option<Uuid>) -> Uuid {
+    appeal.expect("the appeal was stored")
+}
+
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn a_reversed_action_takes_no_new_appeals_and_closes_the_open_ones() -> Result<()> {
+    let server = Server::start().await?;
+    let db = server.db().await?;
+    let (guild, alice) = (GuildId::new(1), UserId::new(10));
+    set_up(&db, &[1]).await?;
+    let ban = action(1, 10, ActionType::Ban);
+    record(&db, &[&ban]).await?;
+    let open = stored(db.create_appeal(guild, alice, ban.id, "first").await?);
+
+    db.record_reversal(ban.id, "rolled back").await?;
+
+    assert!(db.action_reversed(ban.id).await?);
+    assert!(db.open_appeals(guild).await?.is_empty());
+    assert_eq!(db.create_appeal(guild, alice, ban.id, "again").await?, None);
+    // Nothing was stored for the refused appeal.
+    assert!(db.appeal(guild, open).await?.is_some());
+    // The appeal was closed by the reversal, so there is nothing left for an admin to close.
+    assert!(!db.close_appeal(guild, open, "late").await?);
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn a_closed_appeal_can_be_opened_again_once() -> Result<()> {
+    let server = Server::start().await?;
+    let db = server.db().await?;
+    let (guild, alice) = (GuildId::new(1), UserId::new(10));
+    set_up(&db, &[1]).await?;
+    let ban = action(1, 10, ActionType::Kick);
+    record(&db, &[&ban]).await?;
+    let appeal = stored(db.create_appeal(guild, alice, ban.id, "sorry").await?);
+
+    assert!(db.close_appeal(guild, appeal, "accepted").await?);
+    assert!(!db.reopen_appeal(guild, Uuid::new_v4()).await?);
+    assert!(db.reopen_appeal(guild, appeal).await?);
+    assert!(!db.reopen_appeal(guild, appeal).await?);
+    assert_eq!(db.open_appeals(guild).await?.len(), 1);
     Ok(())
 }
 
@@ -922,9 +968,10 @@ async fn retention_purges_only_what_is_old_and_finished() -> Result<()> {
     db.record_reversal(old_warn.id, "undone").await?;
     db.create_appeal(guild, user, old_appealed.id, "pending")
         .await?;
-    let settled = db
-        .create_appeal(guild, user, old_settled.id, "resolved")
-        .await?;
+    let settled = stored(
+        db.create_appeal(guild, user, old_settled.id, "resolved")
+            .await?,
+    );
     db.close_appeal(guild, settled, "done").await?;
 
     assert!(db.purge_old_actions(0).await.is_err());
@@ -962,7 +1009,9 @@ async fn old_resolved_appeals_lose_their_text_only() -> Result<()> {
     for _ in 0..3 {
         let kick = action(1, 2, ActionType::Kick);
         record(&db, &[&kick]).await?;
-        appeals.push(db.create_appeal(guild, user, kick.id, "my story").await?);
+        appeals.push(stored(
+            db.create_appeal(guild, user, kick.id, "my story").await?,
+        ));
     }
     let [long_resolved, just_resolved, open] = appeals[..] else {
         panic!("three appeals were created");
@@ -1016,9 +1065,10 @@ async fn purging_a_server_removes_everything_of_it_and_nothing_else() -> Result<
         let mut kick = action(guild.get(), 3, ActionType::Kick);
         kick.deletions = vec![deletion(4, 5)];
         record(&db, &[&kick]).await?;
-        db.record_reversal(kick.id, "undone").await?;
+        // The appeal comes first: a reversed action takes no new appeals.
         db.create_appeal(guild, kick.user_id, kick.id, "why")
             .await?;
+        db.record_reversal(kick.id, "undone").await?;
         db.add_exemption(guild, Exempt::Role(RoleId::new(6)))
             .await?;
         db.save_guild_rules(&GuildRules {
@@ -1144,7 +1194,7 @@ async fn rows_with_a_zero_id_are_left_out_of_reads() -> Result<()> {
     due.ban_secs = 60;
     due.deletions = vec![deletion(3, 4)];
     record(&db, &[&due]).await?;
-    let appeal = db.create_appeal(guild, user, due.id, "why").await?;
+    let appeal = stored(db.create_appeal(guild, user, due.id, "why").await?);
 
     let mut raw = server.raw().await?;
     sqlx::raw_sql(

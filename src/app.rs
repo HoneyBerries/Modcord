@@ -25,6 +25,9 @@ pub struct App {
     pub config: Config,
     pub db: Db,
     pub llm: Llm,
+    /// Set by `--runtest`, which registers the commands and then stops. It changes nothing else on
+    /// Discord: no background jobs, no events handled, no commands run.
+    pub run_test: bool,
     pub queues: Queues,
     pub shutdown: CancellationToken,
     pub runs: TaskTracker,
@@ -39,13 +42,14 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(config: Config, db: Db, llm: Llm) -> Self {
+    pub fn new(config: Config, db: Db, llm: Llm, run_test: bool) -> Self {
         let ttl = config.cache.rules_refresh;
         let queues = Queues::new(config.moderation.max_queue_size_per_guild);
         Self {
             config,
             db,
             llm,
+            run_test,
             queues,
             shutdown: CancellationToken::new(),
             runs: TaskTracker::new(),

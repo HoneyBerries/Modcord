@@ -200,6 +200,66 @@ pub fn status_ping(interaction_id: u64, invoker: &Value) -> Value {
     })
 }
 
+/// A slash command `/debug purge channel:<channel>`.
+pub fn debug_purge(interaction_id: u64, invoker: &Value, channel: u64) -> Value {
+    json!({
+        "id": interaction_id.to_string(),
+        "application_id": APPLICATION.to_string(),
+        "type": 2,
+        "data": {
+            "id": COMMAND.to_string(),
+            "name": "debug",
+            "type": 1,
+            "options": [{
+                "name": "purge",
+                "type": 1,
+                "options": [{"name": "channel", "type": 7, "value": channel.to_string()}],
+            }],
+            "resolved": {"channels": {
+                channel.to_string(): {"id": channel.to_string(), "name": "general", "type": 0, "permissions": "0"},
+            }},
+        },
+        "guild_id": GUILD.to_string(),
+        "channel_id": GENERAL.to_string(),
+        "member": invoker,
+        "token": format!("token-{interaction_id}"),
+        "version": 1,
+        "app_permissions": "0",
+        "locale": "en-US",
+        "guild_locale": "en-US",
+        "entitlements": [],
+        "authorizing_integration_owners": {},
+        "attachment_size_limit": 10_485_760,
+    })
+}
+
+/// The reason form of an appeal, submitted with `reason` as its only answer.
+pub fn appeal_form(interaction_id: u64, invoker: &Value, custom_id: &str, reason: &str) -> Value {
+    json!({
+        "id": interaction_id.to_string(),
+        "application_id": APPLICATION.to_string(),
+        "type": 5,
+        "data": {
+            "custom_id": custom_id,
+            "components": [{
+                "type": 1,
+                "components": [{"type": 4, "custom_id": "reason", "value": reason}],
+            }],
+        },
+        "guild_id": GUILD.to_string(),
+        "channel_id": GENERAL.to_string(),
+        "member": invoker,
+        "token": format!("token-{interaction_id}"),
+        "version": 1,
+        "app_permissions": "0",
+        "locale": "en-US",
+        "guild_locale": "en-US",
+        "entitlements": [],
+        "authorizing_integration_owners": {},
+        "attachment_size_limit": 10_485_760,
+    })
+}
+
 /// A button press on a message the bot posted.
 pub fn button_press(interaction_id: u64, invoker: &Value, custom_id: &str, on: &Value) -> Value {
     json!({

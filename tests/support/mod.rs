@@ -83,6 +83,12 @@ impl Harness {
     /// in the cache. The server has one text channel for conversation, one for the audit log, a
     /// moderator role, and four members: Alice, Bob, Charlie and a moderator with Manage Server.
     pub async fn start() -> Result<Self> {
+        Self::start_with(false).await
+    }
+
+    /// As `start`, and with `run_test` set as `--runtest` sets it: the bot registers its commands and
+    /// then does nothing else.
+    pub async fn start_with(run_test: bool) -> Result<Self> {
         // Output is shown only for failing tests, and RUST_LOG turns it on for all of them.
         let _ = tracing_subscriber::fmt()
             .with_test_writer()
@@ -121,7 +127,7 @@ impl Harness {
         let config = Config::load(&home, &Env::new(HashMap::new(), HashMap::new()))?;
         let llm_client = Llm::new(&config.ai, "test-key")?;
         let db = Db::connect(&config.database, "postgres").await?;
-        let app = Arc::new(App::new(config, db, llm_client));
+        let app = Arc::new(App::new(config, db, llm_client, run_test));
         let http = HttpBuilder::new("test-token")
             .proxy(discord.uri())
             .ratelimiter_disabled(true)
@@ -501,6 +507,24 @@ async fn mount_discord(server: &MockServer, gateway_url: &str) {
     Mock::given(method("PUT"))
         .and(path_regex(r"^/api/v10/guilds/\d+/bans/\d+$"))
         .respond_with(ResponseTemplate::new(204))
+        .mount(server)
+        .await;
+    Mock::given(method("DELETE"))
+        .and(path_regex(r"^/api/v10/guilds/\d+/bans/\d+$"))
+        .respond_with(ResponseTemplate::new(204))
+        .mount(server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(base(&format!("channels/{}", discord::GENERAL))))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": discord::GENERAL.to_string(),
+            "type": 0,
+            "guild_id": discord::GUILD.to_string(),
+            "name": "general",
+            "position": 0,
+            "permission_overwrites": [],
+            "nsfw": false,
+        })))
         .mount(server)
         .await;
     Mock::given(method("POST"))

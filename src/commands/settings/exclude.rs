@@ -253,21 +253,46 @@ async fn listing(ctx: CommandContext<'_>, guild: GuildId) -> Result<String> {
     Ok(render_listing(&users, &roles, &channels))
 }
 
+/// Discord's limit for one message.
+const MESSAGE_LIMIT: usize = 2000;
+
+/// The listing, shortened if it would not fit in one message. Entries are dropped from the end of the
+/// longest section until it fits, and each section says how many it left out.
 fn render_listing(users: &[String], roles: &[String], channels: &[String]) -> String {
+    let sections = [users, roles, channels];
+    let mut shown = sections.map(<[String]>::len);
+    loop {
+        let text = render(sections, shown);
+        if text.chars().count() <= MESSAGE_LIMIT || shown.iter().all(|&count| count == 0) {
+            return text;
+        }
+        let longest = (0..shown.len())
+            .max_by_key(|&index| shown[index])
+            .unwrap_or(0);
+        shown[longest] -= 1;
+    }
+}
+
+fn render(sections: [&[String]; 3], shown: [usize; 3]) -> String {
     format!(
         "**Excluded users (highest priority):**\n{}\n\n**Excluded roles:**\n{}\n\n**Excluded channels:**\n{}",
-        section(users),
-        section(roles),
-        section(channels)
+        section(sections[0], shown[0]),
+        section(sections[1], shown[1]),
+        section(sections[2], shown[2])
     )
 }
 
-fn section(lines: &[String]) -> String {
+/// The first `shown` entries, then a line saying how many were left out.
+fn section(lines: &[String], shown: usize) -> String {
     if lines.is_empty() {
-        "None".to_owned()
-    } else {
-        lines.join("\n")
+        return "None".to_owned();
     }
+    let mut rows = lines[..shown].to_vec();
+    let hidden = lines.len() - shown;
+    if hidden > 0 {
+        rows.push(format!("and {hidden} more"));
+    }
+    rows.join("\n")
 }
 
 #[cfg(test)]
@@ -353,5 +378,15 @@ mod tests {
             text,
             "**Excluded users (highest priority):**\n- <@1>\n- <@2> (not in server or deleted user)\n\n**Excluded roles:**\n- <@&3> (deleted role)\n\n**Excluded channels:**\nNone"
         );
+    }
+
+    #[test]
+    fn a_listing_too_long_for_one_message_says_how_many_are_left_out() {
+        let users: Vec<String> = (0..400).map(|id| format!("- <@{id}>")).collect();
+        let text = render_listing(&users, &[], &[]);
+        assert!(text.chars().count() <= MESSAGE_LIMIT);
+        assert!(text.contains("- <@0>\n"));
+        let shown = text.matches("- <@").count();
+        assert!(text.contains(&format!("and {} more", 400 - shown)));
     }
 }

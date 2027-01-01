@@ -201,26 +201,48 @@ pub(super) async fn purge(
         }
     };
 
-    // Answered before the channel goes, so the interaction does not depend on it.
-    reply(ctx, format!("Purging <#{}>...", target.id)).await?;
-    // If the deletion fails, the channel is untouched, so nothing is lost.
-    if let Err(error) = target.id.delete(&sctx.http).await {
-        error!(guild = %guild, channel = %target.id, "could not delete the channel to purge it: {error}");
-        return Ok(());
-    }
-    if let Err(error) = guild
+    // The replacement is created first. If that fails, nothing is deleted, so nothing is lost.
+    let replacement = match guild
         .create_channel(&sctx.http, replacement_for(&target))
         .await
     {
-        error!(
-            guild = %guild,
-            channel = %target.name,
-            "the channel was deleted to purge it but could not be recreated: {error}"
-        );
-        return Ok(());
+        Ok(replacement) => replacement,
+        Err(error) => {
+            error!(guild = %guild, channel = %target.id, "could not create the replacement channel, so the channel is not purged: {error}");
+            return reply(
+                ctx,
+                format!(
+                    "<#{}> was not purged: its replacement could not be created ({error}). Check that the bot may manage channels. Nothing was deleted.",
+                    target.id
+                ),
+            )
+            .await;
+        }
+    };
+    if let Err(error) = target.id.delete(&sctx.http).await {
+        error!(guild = %guild, channel = %target.id, "could not delete the channel to purge it: {error}");
+        // Removes the replacement again, so that the server is left as it was.
+        if let Err(cleanup) = replacement.id.delete(&sctx.http).await {
+            error!(guild = %guild, channel = %replacement.id, "could not remove the unused replacement channel: {cleanup}");
+        }
+        return reply(
+            ctx,
+            format!(
+                "<#{}> was not purged: it could not be deleted ({error}). Nothing was changed.",
+                target.id
+            ),
+        )
+        .await;
     }
     info!(guild = %guild, channel = %target.name, "purged a channel");
-    Ok(())
+    reply(
+        ctx,
+        format!(
+            "Purged #{}. The replacement is <#{}>.",
+            target.name, replacement.id
+        ),
+    )
+    .await
 }
 
 /// Lists all available bot commands and their descriptions

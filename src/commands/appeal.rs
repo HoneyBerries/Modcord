@@ -57,6 +57,7 @@ const NO_ACTIONS: &str = "You have no recorded actions to appeal.";
 const NO_LONGER_EXISTS: &str = "The action you are appealing no longer exists.";
 const NOT_APPEALABLE: &str = "This action cannot be appealed.";
 const ALREADY_APPEALED: &str = "You already have an open appeal for this action.";
+const ALREADY_REVERSED: &str = "This action was already reversed, so it cannot be appealed.";
 const SUBMIT_FAILED: &str = "Failed to submit appeal. Please try again later.";
 const INVALID_MODAL_ID: &str = "Invalid appeal modal ID.";
 const INVALID_ACTION_ID: &str = "Invalid action ID format.";
@@ -399,7 +400,8 @@ async fn send_appeal(app: &App, ctx: &DiscordContext, modal: &ModalInteraction) 
         .create_appeal(action.guild_id, user, action.id, reason)
         .await
     {
-        Ok(id) => id,
+        Ok(Some(id)) => id,
+        Ok(None) => return Ok(ALREADY_REVERSED.to_owned()),
         Err(error) if error.is::<Gone>() => return Ok(NO_LONGER_EXISTS.to_owned()),
         Err(error) => {
             error!(action = %action_id, user = %user, "could not store the appeal: {error:#}");
@@ -442,6 +444,9 @@ async fn resolve_button(app: &App, ctx: &DiscordContext, button: &ComponentInter
 }
 
 /// Returns the text to answer the moderator with.
+///
+/// The appeal is claimed before anything else is done, so of two presses (Accept and Reject, say) only
+/// the one that closes the appeal goes on. If accepting cannot be carried out, the appeal is opened again.
 async fn resolve(app: &App, ctx: &DiscordContext, button: &ComponentInteraction) -> Result<String> {
     if !may_resolve(app, button).await {
         return Ok(ONLY_ADMINS_RESOLVE.to_owned());
@@ -452,26 +457,24 @@ async fn resolve(app: &App, ctx: &DiscordContext, button: &ComponentInteraction)
     let Some(guild) = button.guild_id else {
         return Ok(GUILD_NOT_FOUND.to_owned());
     };
-    let Some(appeal) = app
-        .db
-        .open_appeals(guild)
-        .await?
-        .into_iter()
-        .find(|appeal| appeal.id == appeal_id)
-    else {
+    let Some(appeal) = app.db.appeal(guild, appeal_id).await? else {
         return Ok(ALREADY_RESOLVED.to_owned());
     };
 
     let moderator = &button.user;
-    if verdict == AppealVerdict::Accepted {
-        let reason = format!("Appeal accepted by {}", moderator.name);
-        if !rollback(app, ctx, guild, appeal.action.id, &reason).await? {
-            return Ok(ROLLBACK_FAILED.to_owned());
-        }
-    }
     let note = verdict_note(verdict, &moderator.name);
     if !app.db.close_appeal(guild, appeal_id, &note).await? {
         return Ok(ALREADY_RESOLVED.to_owned());
+    }
+    if verdict == AppealVerdict::Accepted {
+        match undo_for_accepted(app, ctx, guild, &appeal, &moderator.name).await {
+            Ok(true) => {}
+            Ok(false) => return Ok(reopened_after_failure(app, guild, appeal_id).await),
+            Err(error) => {
+                error!(appeal = %appeal_id, guild = %guild, "could not undo the action of an accepted appeal: {error:#}");
+                return Ok(reopened_after_failure(app, guild, appeal_id).await);
+            }
+        }
     }
 
     let decision = appeal_decision_dm(
@@ -493,6 +496,35 @@ async fn resolve(app: &App, ctx: &DiscordContext, button: &ComponentInteraction)
         )
         .await?;
     Ok(resolved_text(verdict).to_owned())
+}
+
+/// The answer when accepting an appeal could not be carried out. The appeal is opened again, so a
+/// moderator can still decide it once the action can be undone.
+async fn reopened_after_failure(app: &App, guild: GuildId, appeal_id: Uuid) -> String {
+    match app.db.reopen_appeal(guild, appeal_id).await {
+        Ok(true) => format!("{ROLLBACK_FAILED} The appeal is open again."),
+        Ok(false) | Err(_) => {
+            error!(appeal = %appeal_id, guild = %guild, "could not open the appeal again after its accepting failed");
+            format!(
+                "{ROLLBACK_FAILED} The appeal could not be opened again, so check it in the audit log."
+            )
+        }
+    }
+}
+
+/// Undoes the action of an accepted appeal. An action that was already reversed needs nothing more.
+async fn undo_for_accepted(
+    app: &App,
+    ctx: &DiscordContext,
+    guild: GuildId,
+    appeal: &Appeal,
+    moderator: &str,
+) -> Result<bool> {
+    if app.db.action_reversed(appeal.action.id).await? {
+        return Ok(true);
+    }
+    let reason = format!("Appeal accepted by {moderator}");
+    rollback(app, ctx, guild, appeal.action.id, &reason).await
 }
 
 /// Checked on every press, from the permissions the press itself carries.

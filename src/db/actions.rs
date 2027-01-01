@@ -170,24 +170,48 @@ impl Db {
         .await
     }
 
-    /// Marks an action as undone. Reversing it again replaces the earlier note.
+    /// Marks an action as undone. Reversing it again replaces the earlier note. Any appeal still open
+    /// about the action is closed in the same statement, because there is nothing left to appeal.
     pub async fn record_reversal(&self, action_id: Uuid, reason: &str) -> Result<()> {
         self.run("record a reversal", async |connection| {
             sqlx::query(
-                "INSERT INTO guild_moderation_action_reversals (action_id, reason) \
-                 VALUES ($1, $2) \
-                 ON CONFLICT (action_id) DO UPDATE SET \
-                    reason = EXCLUDED.reason, reversed_at = EXCLUDED.reversed_at",
+                "WITH reversal AS ( \
+                    INSERT INTO guild_moderation_action_reversals (action_id, reason) \
+                    VALUES ($1, $2) \
+                    ON CONFLICT (action_id) DO UPDATE SET \
+                        reason = EXCLUDED.reason, reversed_at = EXCLUDED.reversed_at \
+                 ) \
+                 UPDATE moderation_appeals \
+                 SET is_open = FALSE, resolution_note = $3, resolved_at = CURRENT_TIMESTAMP \
+                 WHERE action_id = $1 AND is_open",
             )
             .bind(action_id)
             .bind(reason)
+            .bind(REVERSED_APPEAL_NOTE)
             .execute(connection)
             .await?;
             Ok(())
         })
         .await
     }
+
+    /// Whether the action has been reversed, or refused by Discord and recorded as not applied.
+    pub async fn action_reversed(&self, action_id: Uuid) -> Result<bool> {
+        self.run("check a reversal", async |connection| {
+            let reversed = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM guild_moderation_action_reversals WHERE action_id = $1)",
+            )
+            .bind(action_id)
+            .fetch_one(connection)
+            .await?;
+            Ok(reversed)
+        })
+        .await
+    }
 }
+
+/// The note an appeal gets when its action is reversed before the appeal is decided.
+const REVERSED_APPEAL_NOTE: &str = "The action was already reversed, so the appeal was closed.";
 
 async fn fetch_actions(
     connection: &mut PgConnection,
