@@ -313,7 +313,7 @@ pub async fn settings(ctx: CommandContext<'_>) -> Result<(), Error> {
 
 #[poise::command(slash_command)]
 /// Reset all preferences to their default values
-pub async fn reset(ctx: CommandContext<'_>) -> Result<(), Error> {
+async fn reset(ctx: CommandContext<'_>) -> Result<(), Error> {
     let Some(guild) = managed_guild(ctx, MANAGE_REFUSAL).await? else {
         return Ok(());
     };

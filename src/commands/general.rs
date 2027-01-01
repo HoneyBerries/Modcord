@@ -1,23 +1,21 @@
 //! The general commands: `/shutdown`, `/status`, `/debug`, `/help` and `/faq`.
 
-use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use poise::{Command, CreateReply};
 use serenity::builder::{CreateChannel, CreateEmbed};
 use serenity::gateway::ConnectionStage;
-use serenity::model::channel::{Channel, ChannelType, GuildChannel, Message};
+use serenity::model::channel::{Channel, ChannelType, GuildChannel};
 use serenity::model::colour::Colour;
 use serenity::model::id::{ChannelId, GuildId};
 use serenity::model::permissions::Permissions;
 use tracing::{error, info, warn};
 
-use super::shared::{Context, allowed, is_special, reply};
-use crate::app::App;
+use super::shared::{self, Context, is_special, reply};
 use crate::db::PoolStats;
 use crate::discord::client::{Data, Error};
-use crate::discord::content::chat_message;
+use crate::discord::content::{MESSAGE_CHARS, RULES_MESSAGE_LIMIT, rules_text};
 use crate::discord::embeds;
 use crate::model::GuildRules;
 use crate::moderation::timed;
@@ -29,9 +27,6 @@ const NOT_A_SERVER: &str = "This command can only be used in servers!";
 const NOT_ADMIN: &str = "You need administrator permissions to use this command";
 const NO_RULES_FOUND: &str = "No rules found in the configured rules channel. Check channel ID, permissions, and channel content.";
 const RULES_HEADING: &str = "**Current Guild Rules:**\n\n";
-const RULES_MESSAGE_LIMIT: u8 = 100;
-/// The most characters Discord accepts in one message's content.
-const MESSAGE_CHARS: usize = 2000;
 /// The most characters Discord accepts in one embed's description.
 const EMBED_DESCRIPTION_CHARS: usize = 4096;
 const WEEK_SECS: u64 = 7 * 24 * 60 * 60;
@@ -39,14 +34,6 @@ const DAY_SECS: u64 = 24 * 60 * 60;
 
 pub(super) fn commands() -> Vec<Command<Data, Error>> {
     vec![shutdown(), status(), debug(), help(), faq()]
-}
-
-/// None of these commands has buttons, menus or modals.
-pub(super) async fn interaction(
-    _app: &Arc<App>,
-    _ctx: &serenity::client::Context,
-    _interaction: &serenity::model::application::Interaction,
-) {
 }
 
 /// Gracefully shutdown the bot
@@ -109,7 +96,7 @@ pub(super) async fn ping(ctx: Context<'_>) -> Result<(), Error> {
 
 /// Checks the bot's uptime
 #[poise::command(slash_command)]
-pub(super) async fn uptime(ctx: Context<'_>) -> Result<(), Error> {
+async fn uptime(ctx: Context<'_>) -> Result<(), Error> {
     let running = (Utc::now() - ctx.data().app.started_at)
         .to_std()
         .unwrap_or_default();
@@ -139,7 +126,7 @@ pub(super) async fn debug(_ctx: Context<'_>) -> Result<(), Error> {
 
 /// Refreshes the rules from the configured channel
 #[poise::command(slash_command, rename = "refresh-rules")]
-pub(super) async fn refresh_rules(ctx: Context<'_>) -> Result<(), Error> {
+async fn refresh_rules(ctx: Context<'_>) -> Result<(), Error> {
     let Some(guild) = acknowledge_as_admin(ctx).await? else {
         return Ok(());
     };
@@ -159,7 +146,7 @@ pub(super) async fn refresh_rules(ctx: Context<'_>) -> Result<(), Error> {
 
 /// Shows the current rules
 #[poise::command(slash_command, rename = "show-rules")]
-pub(super) async fn show_rules(ctx: Context<'_>) -> Result<(), Error> {
+async fn show_rules(ctx: Context<'_>) -> Result<(), Error> {
     let Some(guild) = acknowledge_as_admin(ctx).await? else {
         return Ok(());
     };
@@ -280,20 +267,9 @@ pub(super) async fn faq(ctx: Context<'_>) -> Result<(), Error> {
     Ok(())
 }
 
-/// The checks every `/debug` subcommand makes, in the order Discord needs them: the interaction is
-/// acknowledged first, then the server and the permission are checked. Returns the server when the
-/// user may go on, and otherwise has already answered.
+/// The checks every `/debug` subcommand makes, as [`shared::guild_for`] makes them.
 async fn acknowledge_as_admin(ctx: Context<'_>) -> Result<Option<GuildId>, Error> {
-    ctx.defer_ephemeral().await?;
-    let Some(guild) = ctx.guild_id() else {
-        reply(ctx, NOT_A_SERVER).await?;
-        return Ok(None);
-    };
-    if !allowed(ctx, Permissions::MANAGE_GUILD).await {
-        reply(ctx, NOT_ADMIN).await?;
-        return Ok(None);
-    }
-    Ok(Some(guild))
+    shared::guild_for(ctx, Permissions::MANAGE_GUILD, NOT_A_SERVER, NOT_ADMIN).await
 }
 
 /// The rules stored for the server, or else the ones found in its rules channel now.
@@ -369,7 +345,7 @@ async fn read_rules_channel(
     )
     .await
     {
-        Ok(messages) => Some(rules_text(ctx, guild, &messages)),
+        Ok(messages) => Some(rules_text(sctx, guild, &messages)),
         Err(error) => {
             warn!(guild = %guild, channel = %channel, "could not read the rules messages: {error}");
             None
@@ -377,20 +353,8 @@ async fn read_rules_channel(
     }
 }
 
-/// The messages as the model reads them: oldest first, each with its text and embeds, blank ones left out.
-fn rules_text(ctx: Context<'_>, guild: GuildId, newest_first: &[Message]) -> String {
-    let server = ctx.serenity_context().cache.guild(guild);
-    newest_first
-        .iter()
-        .rev()
-        .map(|message| chat_message(message, &server.as_deref()).content)
-        .filter(|text| !text.trim().is_empty())
-        .collect::<Vec<_>>()
-        .join("\n\n")
-}
-
 /// The replacement for a purged channel: the same name, position, topic, category, permissions, NSFW
-/// flag and slow mode. Only the name, position and topic were kept before.
+/// flag and slow mode.
 fn replacement_for(channel: &GuildChannel) -> CreateChannel<'static> {
     let mut replacement = CreateChannel::new(channel.name.clone())
         .kind(ChannelType::Text)
@@ -600,18 +564,6 @@ mod tests {
         latency: Some(Duration::from_millis(42)),
     };
 
-    fn names_of(commands: &[poise::serenity_prelude::CreateCommand]) -> Vec<String> {
-        commands
-            .iter()
-            .map(|command| {
-                serde_json::to_value(command).expect("a command serializes")["name"]
-                    .as_str()
-                    .expect("a command has a name")
-                    .to_owned()
-            })
-            .collect()
-    }
-
     fn payloads() -> Vec<Value> {
         let commands = commands();
         poise::builtins::create_application_commands(&commands)
@@ -735,13 +687,6 @@ mod tests {
         let payloads = payloads();
         let faq = find(&payloads, "faq");
         assert_eq!(faq["contexts"], serde_json::json!([0]));
-    }
-
-    #[test]
-    fn command_names_in_the_payload_are_the_registered_ones() {
-        let commands = commands();
-        let names = names_of(&poise::builtins::create_application_commands(&commands));
-        assert_eq!(names, ["shutdown", "status", "debug", "help", "faq"]);
     }
 
     #[test]

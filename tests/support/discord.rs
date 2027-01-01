@@ -174,22 +174,17 @@ pub fn ready(guilds: &[u64]) -> Value {
     })
 }
 
-/// A slash command interaction for `/status ping`.
-pub fn status_ping(interaction_id: u64, invoker: &Value) -> Value {
+/// The parts every interaction from the test server has in common.
+fn interaction(id: u64, kind: u8, invoker: &Value, data: Value) -> Value {
     json!({
-        "id": interaction_id.to_string(),
+        "id": id.to_string(),
         "application_id": APPLICATION.to_string(),
-        "type": 2,
-        "data": {
-            "id": COMMAND.to_string(),
-            "name": "status",
-            "type": 1,
-            "options": [{"name": "ping", "type": 1, "options": []}],
-        },
+        "type": kind,
+        "data": data,
         "guild_id": GUILD.to_string(),
         "channel_id": GENERAL.to_string(),
         "member": invoker,
-        "token": format!("token-{interaction_id}"),
+        "token": format!("token-{id}"),
         "version": 1,
         "app_permissions": "0",
         "locale": "en-US",
@@ -200,13 +195,28 @@ pub fn status_ping(interaction_id: u64, invoker: &Value) -> Value {
     })
 }
 
+/// A slash command interaction for `/status ping`.
+pub fn status_ping(interaction_id: u64, invoker: &Value) -> Value {
+    interaction(
+        interaction_id,
+        2,
+        invoker,
+        json!({
+            "id": COMMAND.to_string(),
+            "name": "status",
+            "type": 1,
+            "options": [{"name": "ping", "type": 1, "options": []}],
+        }),
+    )
+}
+
 /// A slash command `/debug purge channel:<channel>`.
 pub fn debug_purge(interaction_id: u64, invoker: &Value, channel: u64) -> Value {
-    json!({
-        "id": interaction_id.to_string(),
-        "application_id": APPLICATION.to_string(),
-        "type": 2,
-        "data": {
+    interaction(
+        interaction_id,
+        2,
+        invoker,
+        json!({
             "id": COMMAND.to_string(),
             "name": "debug",
             "type": 1,
@@ -218,66 +228,34 @@ pub fn debug_purge(interaction_id: u64, invoker: &Value, channel: u64) -> Value 
             "resolved": {"channels": {
                 channel.to_string(): {"id": channel.to_string(), "name": "general", "type": 0, "permissions": "0"},
             }},
-        },
-        "guild_id": GUILD.to_string(),
-        "channel_id": GENERAL.to_string(),
-        "member": invoker,
-        "token": format!("token-{interaction_id}"),
-        "version": 1,
-        "app_permissions": "0",
-        "locale": "en-US",
-        "guild_locale": "en-US",
-        "entitlements": [],
-        "authorizing_integration_owners": {},
-        "attachment_size_limit": 10_485_760,
-    })
+        }),
+    )
 }
 
 /// The reason form of an appeal, submitted with `reason` as its only answer.
 pub fn appeal_form(interaction_id: u64, invoker: &Value, custom_id: &str, reason: &str) -> Value {
-    json!({
-        "id": interaction_id.to_string(),
-        "application_id": APPLICATION.to_string(),
-        "type": 5,
-        "data": {
+    interaction(
+        interaction_id,
+        5,
+        invoker,
+        json!({
             "custom_id": custom_id,
             "components": [{
                 "type": 1,
                 "components": [{"type": 4, "custom_id": "reason", "value": reason}],
             }],
-        },
-        "guild_id": GUILD.to_string(),
-        "channel_id": GENERAL.to_string(),
-        "member": invoker,
-        "token": format!("token-{interaction_id}"),
-        "version": 1,
-        "app_permissions": "0",
-        "locale": "en-US",
-        "guild_locale": "en-US",
-        "entitlements": [],
-        "authorizing_integration_owners": {},
-        "attachment_size_limit": 10_485_760,
-    })
+        }),
+    )
 }
 
 /// A button press on a message the bot posted.
 pub fn button_press(interaction_id: u64, invoker: &Value, custom_id: &str, on: &Value) -> Value {
-    json!({
-        "id": interaction_id.to_string(),
-        "application_id": APPLICATION.to_string(),
-        "type": 3,
-        "data": {"custom_id": custom_id, "component_type": 2},
-        "guild_id": GUILD.to_string(),
-        "channel_id": GENERAL.to_string(),
-        "member": invoker,
-        "message": on,
-        "token": format!("token-{interaction_id}"),
-        "version": 1,
-        "app_permissions": "0",
-        "locale": "en-US",
-        "guild_locale": "en-US",
-        "entitlements": [],
-        "authorizing_integration_owners": {},
-        "attachment_size_limit": 10_485_760,
-    })
+    let mut press = interaction(
+        interaction_id,
+        3,
+        invoker,
+        json!({"custom_id": custom_id, "component_type": 2}),
+    );
+    press["message"] = on.clone();
+    press
 }

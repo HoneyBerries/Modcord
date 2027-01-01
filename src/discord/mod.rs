@@ -5,4 +5,3 @@ pub mod content;
 pub mod embeds;
 pub mod events;
 pub mod onboarding;
-pub mod permissions;

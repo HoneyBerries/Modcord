@@ -59,7 +59,7 @@ pub(super) async fn interaction(app: &Arc<App>, ctx: &Context, interaction: &Int
 
 async fn respond(app: &Arc<App>, ctx: &Context, component: &ComponentInteraction) -> Result<()> {
     acknowledge(ctx, component).await?;
-    if !may_manage(app, component).await {
+    if !shared::pressed_allowed(app, component, MANAGE_PERMISSION).await {
         return answer_privately(ctx, component, MANAGE_REFUSAL).await;
     }
     if component.data.custom_id.starts_with(preferences::PREFIX) {
@@ -69,32 +69,12 @@ async fn respond(app: &Arc<App>, ctx: &Context, component: &ComponentInteraction
     }
 }
 
-/// Defers the reply first, because the checks read the database. Returns the server when the invoker may
-/// manage it; otherwise the refusal is the reply and `None` comes back.
+/// The server, when the invoker may manage it. Otherwise the reply is the refusal and `None` comes back.
 pub(super) async fn managed_guild(
     ctx: CommandContext<'_>,
     refusal: &str,
 ) -> Result<Option<GuildId>> {
-    ctx.defer_ephemeral().await?;
-    let Some(guild) = ctx.guild_id() else {
-        shared::reply(ctx, SERVERS_ONLY).await?;
-        return Ok(None);
-    };
-    if !shared::allowed(ctx, MANAGE_PERMISSION).await {
-        shared::reply(ctx, refusal).await?;
-        return Ok(None);
-    }
-    Ok(Some(guild))
-}
-
-/// The same check as [`managed_guild`] for a press, which carries the presser's permissions with it.
-async fn may_manage(app: &App, component: &ComponentInteraction) -> bool {
-    let held = component
-        .member
-        .as_ref()
-        .and_then(|member| member.permissions);
-    held.is_some_and(|held| shared::grants(held, MANAGE_PERMISSION))
-        || shared::is_special(app, component.user.id).await
+    shared::guild_for(ctx, MANAGE_PERMISSION, SERVERS_ONLY, refusal).await
 }
 
 /// Whether the server still has the channel. The server's own channel list is asked for, not the cache,

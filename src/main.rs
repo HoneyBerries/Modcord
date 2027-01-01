@@ -60,7 +60,7 @@ async fn start(base: &Path, env: &Env, run_test: bool) -> Result<()> {
     let (ready_tx, ready_rx) = oneshot::channel();
     let (runtest_tx, runtest_rx) = oneshot::channel();
     let announcing = tokio::spawn(announce_ready(base.to_path_buf(), ready_rx, runtest_tx));
-    let bot = tokio::spawn(client::run(Arc::clone(&app), http, Some(ready_tx)));
+    let bot = tokio::spawn(client::run(Arc::clone(&app), http, ready_tx));
 
     let outcome = if run_test {
         run_for_test(&app, runtest_rx, bot).await

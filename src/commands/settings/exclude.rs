@@ -13,7 +13,9 @@ use tracing::error;
 use crate::app::App;
 use crate::commands::shared::{self, Context as CommandContext};
 use crate::discord::client::Error;
+use crate::discord::content::MESSAGE_CHARS;
 use crate::model::Exempt;
+use crate::moderation::discord_error::UNKNOWN_MEMBER;
 use crate::moderation::{error_code, timed};
 
 use super::managed_guild;
@@ -21,8 +23,6 @@ use super::managed_guild;
 /// The check is Manage Server, but the refusal names Administrator, as it always has.
 const ADMINISTRATOR_REFUSAL: &str = "You need **Administrator** permissions to use this command.";
 const UNEXPECTED: &str = "An unexpected error occurred. Please try again.";
-/// What Discord answers for a member who is not in the server.
-const UNKNOWN_MEMBER: isize = 10_007;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Verb {
@@ -253,9 +253,6 @@ async fn listing(ctx: CommandContext<'_>, guild: GuildId) -> Result<String> {
     Ok(render_listing(&users, &roles, &channels))
 }
 
-/// Discord's limit for one message.
-const MESSAGE_LIMIT: usize = 2000;
-
 /// The listing, shortened if it would not fit in one message. Entries are dropped from the end of the
 /// longest section until it fits, and each section says how many it left out.
 fn render_listing(users: &[String], roles: &[String], channels: &[String]) -> String {
@@ -263,7 +260,7 @@ fn render_listing(users: &[String], roles: &[String], channels: &[String]) -> St
     let mut shown = sections.map(<[String]>::len);
     loop {
         let text = render(sections, shown);
-        if text.chars().count() <= MESSAGE_LIMIT || shown.iter().all(|&count| count == 0) {
+        if text.chars().count() <= MESSAGE_CHARS || shown.iter().all(|&count| count == 0) {
             return text;
         }
         let longest = (0..shown.len())
@@ -384,7 +381,7 @@ mod tests {
     fn a_listing_too_long_for_one_message_says_how_many_are_left_out() {
         let users: Vec<String> = (0..400).map(|id| format!("- <@{id}>")).collect();
         let text = render_listing(&users, &[], &[]);
-        assert!(text.chars().count() <= MESSAGE_LIMIT);
+        assert!(text.chars().count() <= MESSAGE_CHARS);
         assert!(text.contains("- <@0>\n"));
         let shown = text.matches("- <@").count();
         assert!(text.contains(&format!("and {} more", 400 - shown)));

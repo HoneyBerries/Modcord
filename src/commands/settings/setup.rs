@@ -96,7 +96,7 @@ impl Page {
 }
 
 /// The permissions Modcord needs for the actions the server has switched on.
-pub(super) fn required_permissions(preferences: &GuildPreferences) -> Permissions {
+fn required_permissions(preferences: &GuildPreferences) -> Permissions {
     let mut required = Permissions::VIEW_CHANNEL
         | Permissions::READ_MESSAGE_HISTORY
         | Permissions::SEND_MESSAGES
@@ -186,7 +186,7 @@ pub(super) struct Report {
 }
 
 impl Report {
-    pub(super) fn from_facts(facts: &Facts) -> Self {
+    fn from_facts(facts: &Facts) -> Self {
         let configuration = vec![
             if facts.ai_enabled {
                 Line::ok("AI moderation on")

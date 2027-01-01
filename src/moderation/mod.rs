@@ -13,6 +13,8 @@ use serenity::http::HttpError;
 
 /// The JSON error codes the moderation code tells apart.
 pub mod discord_error {
+    /// That user is not a member of the server.
+    pub const UNKNOWN_MEMBER: isize = 10_007;
     pub const UNKNOWN_MESSAGE: isize = 10_008;
     pub const UNKNOWN_BAN: isize = 10_026;
     pub const MISSING_PERMISSIONS: isize = 50_013;

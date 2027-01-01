@@ -16,7 +16,7 @@ use super::content::{chat_message, is_moderatable};
 use super::embeds;
 use super::onboarding;
 use crate::app::App;
-use crate::model::Exempt;
+use crate::model::{Exempt, Exemptions};
 use crate::moderation::execute::post_audit;
 use crate::moderation::pipeline::enqueue;
 use crate::moderation::timed;
@@ -36,7 +36,7 @@ pub async fn handle(app: &Arc<App>, ctx: &Context, event: &FullEvent) {
             ..
         } => on_messages_deleted(app, *guild_id, multiple_deleted_messages_ids).await,
         FullEvent::GuildCreate { guild, is_new } => {
-            if joined_server(*is_new) {
+            if *is_new == Some(true) {
                 set_up_new_server(app, ctx, guild.id);
             }
         }
@@ -88,13 +88,13 @@ async fn on_message(app: &Arc<App>, ctx: &Context, message: &Message) {
             }
         }
     };
-    queue_if_not_excluded(app, ctx, guild, message, &roles, None).await;
+    queue_if_not_excluded(app, ctx, guild, message, &exemptions, &roles, None);
 }
 
 /// The roles a message's author holds, as the message itself says. A message without member data does not
 /// say, so its roles are unknown: they are needed only when the server excludes some roles, and `None`
 /// means they must be fetched. Without that, no role can exclude the author, so none is assumed.
-pub fn message_roles(member_roles: Option<&[RoleId]>, excludes_roles: bool) -> Option<Vec<RoleId>> {
+fn message_roles(member_roles: Option<&[RoleId]>, excludes_roles: bool) -> Option<Vec<RoleId>> {
     match member_roles {
         Some(roles) => Some(roles.to_vec()),
         None if excludes_roles => None,
@@ -128,6 +128,13 @@ async fn on_message_update(app: &Arc<App>, ctx: &Context, event: &MessageUpdateE
     if !is_moderatable(&message) || !within_window(*message.timestamp, now, window) {
         return;
     }
+    let exemptions = match app.exemptions(guild).await {
+        Ok(exemptions) => exemptions,
+        Err(error) => {
+            warn!(guild = %guild, "could not read the exclusions, so the message is ignored: {error:#}");
+            return;
+        }
+    };
     let member = match timed(limit, ctx.http.get_member(guild, message.author.id)).await {
         Ok(member) => member,
         Err(error) => {
@@ -135,7 +142,15 @@ async fn on_message_update(app: &Arc<App>, ctx: &Context, event: &MessageUpdateE
             return;
         }
     };
-    queue_if_not_excluded(app, ctx, guild, &message, &member.roles, Some(&member)).await;
+    queue_if_not_excluded(
+        app,
+        ctx,
+        guild,
+        &message,
+        &exemptions,
+        &member.roles,
+        Some(&member),
+    );
 }
 
 /// Deleted messages leave the moderation queue when the server asks for that. A bulk deletion is the same
@@ -160,7 +175,7 @@ async fn on_messages_deleted(app: &Arc<App>, guild: Option<GuildId>, messages: &
 /// A server that has just been removed is purged. One that is unavailable, because Discord is having
 /// an outage, keeps its data: the bot is still in it.
 async fn on_guild_removed(app: &Arc<App>, guild: GuildId, unavailable: bool) {
-    if !is_removal(unavailable) {
+    if unavailable {
         debug!(guild = %guild, "a server went unavailable, so its data is kept");
         return;
     }
@@ -221,21 +236,15 @@ async fn welcome(app: &App, ctx: &Context, guild: GuildId) {
 
 /// Queues a message unless the server excludes its author, channel or one of the author's roles.
 /// `member` is the author's server membership when it is known, which names them as the server does.
-async fn queue_if_not_excluded(
+fn queue_if_not_excluded(
     app: &Arc<App>,
     ctx: &Context,
     guild: GuildId,
     message: &Message,
+    exemptions: &Exemptions,
     roles: &[RoleId],
     member: Option<&Member>,
 ) {
-    let exemptions = match app.exemptions(guild).await {
-        Ok(exemptions) => exemptions,
-        Err(error) => {
-            warn!(guild = %guild, "could not read the exclusions, so the message is ignored: {error:#}");
-            return;
-        }
-    };
     if exemptions.covers(message.author.id, message.channel_id, roles) {
         return;
     }
@@ -250,20 +259,8 @@ async fn queue_if_not_excluded(
     enqueue(app, ctx, guild, chat);
 }
 
-/// Whether a `GuildCreate` event is for a server the bot has just joined, rather than one it was
-/// already in when it connected.
-pub fn joined_server(is_new: Option<bool>) -> bool {
-    is_new == Some(true)
-}
-
-/// Whether a `GuildDelete` event means the bot has left the server, rather than that Discord has lost
-/// track of it.
-pub fn is_removal(unavailable: bool) -> bool {
-    !unavailable
-}
-
 /// Whether a message sent at `sent` is still inside the window the model is shown.
-pub fn within_window(sent: DateTime<Utc>, now: DateTime<Utc>, window: std::time::Duration) -> bool {
+fn within_window(sent: DateTime<Utc>, now: DateTime<Utc>, window: std::time::Duration) -> bool {
     let window = TimeDelta::from_std(window).unwrap_or(TimeDelta::MAX);
     now.signed_duration_since(sent) <= window
 }
@@ -275,19 +272,6 @@ mod tests {
     use chrono::TimeZone;
 
     use super::*;
-
-    #[test]
-    fn only_a_server_that_is_new_to_the_bot_is_set_up_as_joined() {
-        assert!(joined_server(Some(true)));
-        assert!(!joined_server(Some(false)));
-        assert!(!joined_server(None));
-    }
-
-    #[test]
-    fn only_a_server_that_is_really_gone_is_purged() {
-        assert!(is_removal(false));
-        assert!(!is_removal(true));
-    }
 
     #[test]
     fn a_message_is_in_the_window_up_to_exactly_its_age_limit() {

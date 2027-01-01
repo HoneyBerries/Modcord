@@ -60,7 +60,7 @@ impl TypeMapKey for FatalErrors {
 /// Connects to Discord and serves its events until shutdown is requested. `ready` is told once the
 /// slash commands are registered. Whatever happens, the queues are dropped, background work gets a
 /// short time to finish, and the database is closed.
-pub async fn run(app: Arc<App>, http: Http, ready: Option<oneshot::Sender<()>>) -> Result<()> {
+pub async fn run(app: Arc<App>, http: Http, ready: oneshot::Sender<()>) -> Result<()> {
     // Run on its own task, so that a panic in it still reaches the teardown below.
     let serving = tokio::spawn({
         let app = Arc::clone(&app);
@@ -74,7 +74,7 @@ pub async fn run(app: Arc<App>, http: Http, ready: Option<oneshot::Sender<()>>) 
     outcome
 }
 
-async fn serve(app: &Arc<App>, http: Http, ready: Option<oneshot::Sender<()>>) -> Result<()> {
+async fn serve(app: &Arc<App>, http: Http, ready: oneshot::Sender<()>) -> Result<()> {
     let intents = GatewayIntents::all().difference(GatewayIntents::GUILD_PRESENCES);
     let (fatal_tx, mut fatal_rx) = mpsc::unbounded_channel();
     let setup_app = Arc::clone(app);
@@ -139,7 +139,7 @@ async fn serve(app: &Arc<App>, http: Http, ready: Option<oneshot::Sender<()>>) -
 
 async fn setup(
     app: Arc<App>,
-    ready: Option<oneshot::Sender<()>>,
+    ready: oneshot::Sender<()>,
     ctx: &Context,
     framework: &Framework<Data, Error>,
 ) -> Result<Data> {
@@ -148,18 +148,13 @@ async fn setup(
         start_tasks_later(&app, ctx.clone(), Arc::clone(&tasks_started));
     }
 
-    // Registering an empty list would delete the commands the bot already has.
     let commands = builtins::create_application_commands(&framework.options().commands);
-    if commands.is_empty() {
-        signal_ready(ready);
-    } else {
-        app.runs.spawn(register_commands(
-            Arc::clone(&app),
-            Arc::clone(&ctx.http),
-            commands,
-            ready,
-        ));
-    }
+    app.runs.spawn(register_commands(
+        Arc::clone(&app),
+        Arc::clone(&ctx.http),
+        commands,
+        ready,
+    ));
     // A failed registration does not fail setup, because a setup failure would leave every later
     // event waiting for data that never arrives.
     Ok(Data { app, tasks_started })
@@ -171,7 +166,7 @@ async fn register_commands(
     app: Arc<App>,
     http: Arc<Http>,
     commands: Vec<serenity::builder::CreateCommand>,
-    ready: Option<oneshot::Sender<()>>,
+    ready: oneshot::Sender<()>,
 ) {
     let limit = app.config.moderation.discord_request_timeout;
     let mut delay = REGISTRATION_RETRY_FIRST;
@@ -188,7 +183,9 @@ async fn register_commands(
         match attempted {
             Ok(_) => {
                 info!("slash commands registered");
-                signal_ready(ready);
+                if ready.send(()).is_err() {
+                    debug!("nothing is waiting for the bot to become ready");
+                }
                 return;
             }
             Err(error) => {
@@ -212,14 +209,6 @@ async fn register_commands(
 /// The wait before the next registration attempt: doubled, up to the longest wait.
 fn next_delay(delay: Duration) -> Duration {
     delay.saturating_mul(2).min(REGISTRATION_RETRY_LAST)
-}
-
-fn signal_ready(ready: Option<oneshot::Sender<()>>) {
-    if let Some(ready) = ready
-        && ready.send(()).is_err()
-    {
-        debug!("nothing is waiting for the bot to become ready");
-    }
 }
 
 /// Starts the background jobs unless they have started already or shutdown has been requested.

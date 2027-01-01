@@ -28,7 +28,7 @@ use serenity::model::permissions::Permissions;
 use tracing::{error, info, warn};
 use uuid::Uuid;
 
-use super::shared::{Context, allowed, grants, is_special, reply};
+use super::shared::{self, Context, reply};
 use crate::app::App;
 use crate::db::Gone;
 use crate::discord::client::{Data, Error};
@@ -144,13 +144,16 @@ async fn list(
     ctx: Context<'_>,
     #[description = "Number of appeals to show (default 5)"] limit: Option<i64>,
 ) -> Result<(), Error> {
-    let Some(guild) = ctx.guild_id() else {
-        return reply(ctx, LIST_GUILD_ONLY).await;
+    let Some(guild) = shared::guild_for(
+        ctx,
+        Permissions::ADMINISTRATOR,
+        LIST_GUILD_ONLY,
+        ONLY_ADMINS_VIEW,
+    )
+    .await?
+    else {
+        return Ok(());
     };
-    ctx.defer_ephemeral().await?;
-    if !allowed(ctx, Permissions::ADMINISTRATOR).await {
-        return reply(ctx, ONLY_ADMINS_VIEW).await;
-    }
     let limit = limit.unwrap_or(DEFAULT_LIMIT);
     if limit <= 0 {
         return reply(ctx, LIMIT_NOT_POSITIVE).await;
@@ -181,13 +184,16 @@ async fn user(
     ctx: Context<'_>,
     #[description = "The user to check"] user: serenity::model::user::User,
 ) -> Result<(), Error> {
-    let Some(guild) = ctx.guild_id() else {
-        return reply(ctx, USER_GUILD_ONLY).await;
+    let Some(guild) = shared::guild_for(
+        ctx,
+        Permissions::ADMINISTRATOR,
+        USER_GUILD_ONLY,
+        ONLY_ADMINS_VIEW,
+    )
+    .await?
+    else {
+        return Ok(());
     };
-    ctx.defer_ephemeral().await?;
-    if !allowed(ctx, Permissions::ADMINISTRATOR).await {
-        return reply(ctx, ONLY_ADMINS_VIEW).await;
-    }
 
     let appeals = ctx
         .data()
@@ -221,13 +227,16 @@ async fn get(
     ctx: Context<'_>,
     #[description = "UUID of the appeal to view"] appeal_id: String,
 ) -> Result<(), Error> {
-    let Some(guild) = ctx.guild_id() else {
-        return reply(ctx, GET_GUILD_ONLY).await;
+    let Some(guild) = shared::guild_for(
+        ctx,
+        Permissions::ADMINISTRATOR,
+        GET_GUILD_ONLY,
+        ONLY_ADMINS_VIEW,
+    )
+    .await?
+    else {
+        return Ok(());
     };
-    ctx.defer_ephemeral().await?;
-    if !allowed(ctx, Permissions::ADMINISTRATOR).await {
-        return reply(ctx, ONLY_ADMINS_VIEW).await;
-    }
     let appeal_id = match parse_appeal_id(&appeal_id) {
         Ok(id) => id,
         Err(text) => return reply(ctx, text).await,
@@ -249,13 +258,16 @@ async fn close(
     #[description = "UUID of the appeal to close"] appeal_id: String,
     #[description = "Optional resolution note visible in the audit trail"] note: Option<String>,
 ) -> Result<(), Error> {
-    let Some(guild) = ctx.guild_id() else {
-        return reply(ctx, CLOSE_GUILD_ONLY).await;
+    let Some(guild) = shared::guild_for(
+        ctx,
+        Permissions::ADMINISTRATOR,
+        CLOSE_GUILD_ONLY,
+        ONLY_ADMINS_CLOSE,
+    )
+    .await?
+    else {
+        return Ok(());
     };
-    ctx.defer_ephemeral().await?;
-    if !allowed(ctx, Permissions::ADMINISTRATOR).await {
-        return reply(ctx, ONLY_ADMINS_CLOSE).await;
-    }
     let appeal_id = match parse_appeal_id(&appeal_id) {
         Ok(id) => id,
         Err(text) => return reply(ctx, text).await,
@@ -448,7 +460,7 @@ async fn resolve_button(app: &App, ctx: &DiscordContext, button: &ComponentInter
 /// The appeal is claimed before anything else is done, so of two presses (Accept and Reject, say) only
 /// the one that closes the appeal goes on. If accepting cannot be carried out, the appeal is opened again.
 async fn resolve(app: &App, ctx: &DiscordContext, button: &ComponentInteraction) -> Result<String> {
-    if !may_resolve(app, button).await {
+    if !shared::pressed_allowed(app, button, Permissions::ADMINISTRATOR).await {
         return Ok(ONLY_ADMINS_RESOLVE.to_owned());
     }
     let Some((verdict, appeal_id)) = parse_resolution(&button.data.custom_id) else {
@@ -467,13 +479,15 @@ async fn resolve(app: &App, ctx: &DiscordContext, button: &ComponentInteraction)
         return Ok(ALREADY_RESOLVED.to_owned());
     }
     if verdict == AppealVerdict::Accepted {
-        match undo_for_accepted(app, ctx, guild, &appeal, &moderator.name).await {
-            Ok(true) => {}
-            Ok(false) => return Ok(reopened_after_failure(app, guild, appeal_id).await),
+        let undone = match undo_for_accepted(app, ctx, guild, &appeal, &moderator.name).await {
+            Ok(undone) => undone,
             Err(error) => {
                 error!(appeal = %appeal_id, guild = %guild, "could not undo the action of an accepted appeal: {error:#}");
-                return Ok(reopened_after_failure(app, guild, appeal_id).await);
+                false
             }
+        };
+        if !undone {
+            return Ok(reopened_after_failure(app, guild, appeal_id).await);
         }
     }
 
@@ -525,13 +539,6 @@ async fn undo_for_accepted(
     }
     let reason = format!("Appeal accepted by {moderator}");
     rollback(app, ctx, guild, appeal.action.id, &reason).await
-}
-
-/// Checked on every press, from the permissions the press itself carries.
-async fn may_resolve(app: &App, button: &ComponentInteraction) -> bool {
-    let held = button.member.as_ref().and_then(|member| member.permissions);
-    held.is_some_and(|held| grants(held, Permissions::ADMINISTRATOR))
-        || is_special(app, button.user.id).await
 }
 
 /// The appeals that may be selected: actions the user could appeal and has not appealed yet, in

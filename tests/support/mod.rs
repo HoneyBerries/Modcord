@@ -134,7 +134,7 @@ impl Harness {
             .build();
 
         let (ready_tx, ready_rx) = oneshot::channel();
-        let bot = tokio::spawn(client::run(Arc::clone(&app), http, Some(ready_tx)));
+        let bot = tokio::spawn(client::run(Arc::clone(&app), http, ready_tx));
 
         if let Err(error) = gateway::wait_until_identified(&gateway).await {
             let seen = discord.received_requests().await.unwrap_or_default();

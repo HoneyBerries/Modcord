@@ -11,11 +11,11 @@ use std::time::Duration;
 
 use anyhow::{Context as _, Result};
 use chrono::{DateTime, TimeDelta, Utc};
+use futures::future;
 use futures::stream::{self, StreamExt};
 use serenity::client::Context;
-use serenity::model::Permissions;
 use serenity::model::channel::{Channel, Message};
-use serenity::model::guild::{Member, PartialGuild, Role};
+use serenity::model::guild::{Member, Role};
 use serenity::model::id::{ChannelId, GuildId, MessageId, RoleId, UserId};
 use tracing::warn;
 
@@ -24,7 +24,6 @@ use crate::ai::prompt::text_or;
 use crate::ai::{self, Batch, BatchChannel, BatchUser, ChatMessage};
 use crate::app::App;
 use crate::discord::content::{Names, chat_message, is_conversation};
-use crate::discord::permissions::guild_permissions;
 
 /// How many lookups of one kind run at the same time.
 const LOOKUPS_IN_FLIGHT: usize = 8;
@@ -42,7 +41,10 @@ pub async fn build_batch(
 ) -> Result<Batch> {
     let limit = app.config.moderation.discord_request_timeout;
     let now = Utc::now();
-    let server = server_info(ctx, limit, guild).await?;
+    // Not the cache: serenity does not apply guild updates to it.
+    let server = timed(limit, ctx.http.get_guild(guild))
+        .await
+        .with_context(|| format!("could not load server {guild}"))?;
 
     let new_ids: HashSet<MessageId> = messages.iter().map(|message| message.id).collect();
     let new_authors = distinct(messages.iter().map(|message| message.author_id));
@@ -70,12 +72,6 @@ pub async fn build_batch(
     let members = fetch_members(ctx, limit, guild, &authors).await;
     let history = convert_history(ctx, guild, &history, &members);
 
-    let everyone = RoleId::new(guild.get());
-    let permissions: HashMap<RoleId, Permissions> = server
-        .roles
-        .iter()
-        .map(|role| (role.id, role.permissions))
-        .collect();
     let created = *guild.created_at();
     let since = ago(now, app.config.moderation.past_actions_lookback);
     let mut users = Vec::with_capacity(new_authors.len());
@@ -83,15 +79,16 @@ pub async fn build_batch(
         let Some(member) = members.get(&author) else {
             continue;
         };
-        let is_owner = author == server.owner_id;
-        let granted =
-            guild_permissions(guild, server.owner_id, author, &member.roles, &permissions);
         users.push(BatchUser {
             id: author,
-            name: member.display_name.clone(),
-            joined_at: member.joined_at.unwrap_or(created),
-            is_staff: ai::is_staff(is_owner, granted),
-            roles: role_names(&server.roles, &member.roles, everyone),
+            name: member.display_name().to_owned(),
+            joined_at: member.joined_at.map_or(created, |joined| *joined),
+            is_staff: ai::is_staff(server.member_permissions(member)),
+            roles: role_names(
+                server.roles.values(),
+                &member.roles,
+                RoleId::new(guild.get()),
+            ),
             past_actions: app
                 .db
                 .recent_actions_for_member(guild, author, since)
@@ -124,98 +121,22 @@ pub async fn build_batch(
     })
 }
 
-/// What the batch needs to know about a server, copied out of the cache or fetched.
-struct ServerInfo {
-    name: String,
-    owner_id: UserId,
-    roles: Vec<RoleInfo>,
-}
-
-/// A role of a server, as far as the batch needs it.
-#[derive(Debug, Clone)]
-pub(crate) struct RoleInfo {
-    pub id: RoleId,
-    pub name: String,
-    pub position: u16,
-    pub permissions: Permissions,
-}
-
-/// What the batch needs to know about a member, copied out of the cache or fetched.
-struct MemberInfo {
-    display_name: String,
-    joined_at: Option<DateTime<Utc>>,
-    roles: Vec<RoleId>,
-}
-
-/// The server's name, owner and roles, read from Discord. The cache is not used for these: serenity does
-/// not apply guild updates to it, so an ownership transfer or a rename would go unseen until a restart.
-async fn server_info(ctx: &Context, limit: Duration, guild: GuildId) -> Result<ServerInfo> {
-    let partial = timed(limit, ctx.http.get_guild(guild))
-        .await
-        .with_context(|| format!("could not load server {guild}"))?;
-    Ok(server_from_partial(&partial))
-}
-
-fn server_from_partial(partial: &PartialGuild) -> ServerInfo {
-    ServerInfo {
-        name: partial.name.clone(),
-        owner_id: partial.owner_id,
-        roles: partial.roles.values().map(role_info).collect(),
-    }
-}
-
-fn role_info(role: &Role) -> RoleInfo {
-    RoleInfo {
-        id: role.id,
-        name: role.name.clone(),
-        position: role.position,
-        permissions: role.permissions,
-    }
-}
-
-fn member_info(member: &Member) -> MemberInfo {
-    MemberInfo {
-        display_name: member.display_name().to_owned(),
-        joined_at: member.joined_at.map(|joined| *joined),
-        roles: member.roles.clone(),
-    }
-}
-
-/// Members are read from the cache first. A member that is missing from the cache may still be in
-/// the server, so the cache's silence is followed by a request.
-async fn fetch_member(
-    ctx: &Context,
-    limit: Duration,
-    guild: GuildId,
-    user: UserId,
-) -> Option<MemberInfo> {
-    if let Some(member) = cached_member(ctx, guild, user) {
-        return Some(member);
-    }
-    match timed(limit, ctx.http.get_member(guild, user)).await {
-        Ok(member) => Some(member_info(&member)),
-        Err(error) => {
-            warn!(guild = %guild, user = %user, "could not load the member, so they are left out: {error}");
-            None
-        }
-    }
-}
-
-fn cached_member(ctx: &Context, guild: GuildId, user: UserId) -> Option<MemberInfo> {
-    let cached = ctx.cache.guild(guild)?;
-    cached.members.get(&user).map(member_info)
-}
-
 async fn fetch_members(
     ctx: &Context,
     limit: Duration,
     guild: GuildId,
     users: &[UserId],
-) -> HashMap<UserId, MemberInfo> {
+) -> HashMap<UserId, Member> {
     stream::iter(users.iter().copied())
-        .map(|user| async move { (user, fetch_member(ctx, limit, guild, user).await) })
+        .map(|user| async move {
+            timed(limit, guild.member(ctx, user))
+                .await
+                .inspect_err(|error| warn!(guild = %guild, user = %user, "could not load the member, so they are left out: {error}"))
+                .ok()
+                .map(|member| (user, member))
+        })
         .buffer_unordered(LOOKUPS_IN_FLIGHT)
-        .filter_map(|(user, member)| async move { member.map(|member| (user, member)) })
+        .filter_map(future::ready)
         .collect()
         .await
 }
@@ -251,7 +172,7 @@ fn convert_history(
     ctx: &Context,
     guild: GuildId,
     messages: &[Message],
-    members: &HashMap<UserId, MemberInfo>,
+    members: &HashMap<UserId, Member>,
 ) -> Vec<ChatMessage> {
     let cached = ctx.cache.guild(guild);
     let names = cached.as_deref();
@@ -260,7 +181,7 @@ fn convert_history(
         .map(|message| {
             let mut converted = chat_message(message, &names);
             if let Some(member) = members.get(&message.author.id) {
-                converted.author_name = member.display_name.clone();
+                converted.author_name = member.display_name().to_owned();
             }
             converted
         })
@@ -295,7 +216,7 @@ fn cached_channel_name(ctx: &Context, guild: GuildId, channel: ChannelId) -> Opt
 }
 
 /// The number of history messages to read from each channel, or `None` when there are none to read.
-pub(crate) fn history_page_size(configured: usize) -> Option<u8> {
+fn history_page_size(configured: usize) -> Option<u8> {
     u8::try_from(configured.min(DISCORD_PAGE_LIMIT))
         .ok()
         .filter(|size| *size > 0)
@@ -303,7 +224,7 @@ pub(crate) fn history_page_size(configured: usize) -> Option<u8> {
 
 /// Whether a message sent at `sent_at` belongs to the history: older than the queue window, but not
 /// older than the history's maximum age.
-pub(crate) fn within_history_window(
+fn within_history_window(
     sent_at: DateTime<Utc>,
     now: DateTime<Utc>,
     queue_duration: Duration,
@@ -322,9 +243,12 @@ fn ago(now: DateTime<Utc>, span: Duration) -> DateTime<Utc> {
 
 /// The names of the roles a member holds, highest first. `@everyone` is left out, because every
 /// member has it.
-pub(crate) fn role_names(roles: &[RoleInfo], held: &[RoleId], everyone: RoleId) -> Vec<String> {
-    let mut held_roles: Vec<&RoleInfo> = roles
-        .iter()
+fn role_names<'a>(
+    roles: impl Iterator<Item = &'a Role>,
+    held: &[RoleId],
+    everyone: RoleId,
+) -> Vec<String> {
+    let mut held_roles: Vec<&Role> = roles
         .filter(|role| role.id != everyone && held.contains(&role.id))
         .collect();
     held_roles.sort_by(|a, b| b.position.cmp(&a.position).then_with(|| a.id.cmp(&b.id)));
@@ -351,13 +275,13 @@ mod tests {
     const QUEUE: Duration = Duration::from_secs(30);
     const MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 
-    fn role(id: u64, name: &str, position: u16) -> RoleInfo {
-        RoleInfo {
-            id: RoleId::new(id),
-            name: name.into(),
-            position,
-            permissions: Permissions::empty(),
-        }
+    fn role(id: u64, name: &str, position: u16) -> Role {
+        serde_json::from_value(serde_json::json!({
+            "id": id.to_string(), "name": name, "position": position, "color": 0,
+            "colors": {"primary_color": 0, "secondary_color": null, "tertiary_color": null},
+            "hoist": false, "managed": false, "mentionable": false, "permissions": "0",
+        }))
+        .unwrap()
     }
 
     #[test]
@@ -412,7 +336,7 @@ mod tests {
             RoleId::new(2),
         ];
         assert_eq!(
-            role_names(&roles, &held, RoleId::new(10)),
+            role_names(roles.iter(), &held, RoleId::new(10)),
             ["Moderators", "Helpers", "Everyone-not-really"]
         );
     }
@@ -421,7 +345,10 @@ mod tests {
     fn roles_at_the_same_position_are_ordered_by_id() {
         let roles = [role(8, "Eight", 3), role(5, "Five", 3)];
         let held = [RoleId::new(8), RoleId::new(5)];
-        assert_eq!(role_names(&roles, &held, RoleId::new(1)), ["Five", "Eight"]);
+        assert_eq!(
+            role_names(roles.iter(), &held, RoleId::new(1)),
+            ["Five", "Eight"]
+        );
     }
 
     #[test]

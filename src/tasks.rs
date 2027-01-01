@@ -12,13 +12,13 @@ use std::time::Duration;
 use anyhow::Context as _;
 use futures::StreamExt;
 use serenity::client::Context;
-use serenity::model::channel::{ChannelType, Message};
+use serenity::model::channel::ChannelType;
 use serenity::model::id::{ChannelId, GuildId};
 use tokio::time::{Instant, Interval, MissedTickBehavior, interval, interval_at};
 use tracing::{debug, error, info, warn};
 
 use crate::app::App;
-use crate::discord::content::chat_message;
+use crate::discord::content::{RULES_MESSAGE_LIMIT, rules_text};
 use crate::discord::onboarding;
 use crate::model::{Action, ChannelGuidelines, GuildRules};
 use crate::moderation::discord_error::UNKNOWN_BAN;
@@ -29,7 +29,6 @@ const RETENTION_DELAY: Duration = Duration::from_secs(60);
 const RETENTION_PERIOD: Duration = Duration::from_secs(24 * 60 * 60);
 /// How many servers are synchronised at the same time.
 const SERVERS_AT_ONCE: usize = 8;
-const RULES_MESSAGE_LIMIT: u8 = 100;
 
 /// Starts every job. Called once, when the cache is first complete, because the jobs read the servers
 /// the bot is in.
@@ -131,7 +130,7 @@ async fn sync_rules(app: &App, ctx: &Context) {
 async fn sync_server_rules(app: &App, ctx: &Context, guild: GuildId) -> anyhow::Result<()> {
     onboarding::ensure_guild(app, ctx, guild).await?;
     let stored = app.db.guild_rules(guild).await?;
-    let Some(channel) = rules_channel(app, ctx, guild).await? else {
+    let Some(channel) = rules_channel(app, ctx, guild, stored.as_ref()).await? else {
         debug!(guild = %guild, "no rules channel is configured");
         let none = GuildRules {
             guild_id: guild,
@@ -169,7 +168,7 @@ async fn sync_server_rules(app: &App, ctx: &Context, guild: GuildId) -> anyhow::
 }
 
 /// Whether storing `fresh` would change the stored rules. A row that is not stored counts as no rules.
-pub fn rules_changed(stored: Option<&GuildRules>, fresh: &GuildRules) -> bool {
+fn rules_changed(stored: Option<&GuildRules>, fresh: &GuildRules) -> bool {
     let Some(stored) = stored else {
         return fresh.rules_channel_id.is_some() || fresh.rules_text.is_some();
     };
@@ -177,7 +176,7 @@ pub fn rules_changed(stored: Option<&GuildRules>, fresh: &GuildRules) -> bool {
 }
 
 /// Whether storing `fresh` would change a channel's stored guidelines. A missing row counts as no text.
-pub fn guidelines_changed(stored: Option<&ChannelGuidelines>, fresh: &ChannelGuidelines) -> bool {
+fn guidelines_changed(stored: Option<&ChannelGuidelines>, fresh: &ChannelGuidelines) -> bool {
     let stored_text = stored.and_then(|stored| stored.text.as_deref());
     stored_text != fresh.text.as_deref()
 }
@@ -188,6 +187,7 @@ async fn rules_channel(
     app: &App,
     ctx: &Context,
     guild: GuildId,
+    stored: Option<&GuildRules>,
 ) -> anyhow::Result<Option<ChannelId>> {
     if let Some(channel) = app
         .db
@@ -197,31 +197,13 @@ async fn rules_channel(
     {
         return Ok(Some(channel));
     }
-    if let Some(channel) = app
-        .db
-        .guild_rules(guild)
-        .await?
-        .and_then(|rules| rules.rules_channel_id)
-    {
+    if let Some(channel) = stored.and_then(|rules| rules.rules_channel_id) {
         return Ok(Some(channel));
     }
     debug!(guild = %guild, "no rules channel is stored, so the server is set up again");
     Ok(onboarding::setup_guild(app, ctx, guild)
         .await?
         .rules_channel_id)
-}
-
-/// The rules as the model reads them: each message's text and embeds, oldest first, with blank messages
-/// left out.
-fn rules_text(ctx: &Context, guild: GuildId, newest_first: &[Message]) -> String {
-    let server = ctx.cache.guild(guild);
-    newest_first
-        .iter()
-        .rev()
-        .map(|message| chat_message(message, &server.as_deref()).content)
-        .filter(|text| !text.trim().is_empty())
-        .collect::<Vec<_>>()
-        .join("\n\n")
 }
 
 /// Stores the topic of every text channel, or an empty topic, so the model knows each channel's
@@ -297,39 +279,17 @@ async fn lift_ban(app: &App, ctx: &Context, ban: &Action) {
             .remove_ban(ban.guild_id, ban.user_id, Some(reason.as_str())),
     )
     .await;
-    let note = match unban_outcome(result.as_ref().map(|_| ()).map_err(error_code)) {
-        UnbanOutcome::Lifted => "expired",
-        UnbanOutcome::AlreadyLifted => "already_unbanned",
-        UnbanOutcome::Failed => {
-            if let Err(error) = &result {
-                warn!(guild = %ban.guild_id, user = %ban.user_id, action = %ban.id, "could not lift an expired ban, and will try again: {error}");
-            }
+    let note = match result {
+        Ok(()) => "expired",
+        Err(error) if error_code(&error) == Some(UNKNOWN_BAN) => "already_unbanned",
+        Err(error) => {
+            warn!(guild = %ban.guild_id, user = %ban.user_id, action = %ban.id, "could not lift an expired ban, and will try again: {error}");
             return;
         }
     };
     info!(guild = %ban.guild_id, user = %ban.user_id, action = %ban.id, "the ban has run out ({note})");
     if let Err(error) = app.db.record_reversal(ban.id, note).await {
         warn!(action = %ban.id, "could not record that the ban was lifted: {error:#}");
-    }
-}
-
-/// What became of an attempt to lift a ban.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum UnbanOutcome {
-    /// Discord lifted the ban now.
-    Lifted,
-    /// Discord says the user was not banned, so there is nothing left to lift.
-    AlreadyLifted,
-    /// Discord refused for some other reason, so the ban is tried again later.
-    Failed,
-}
-
-/// Decides what a failed or successful unban means, from the Discord error code of a failure.
-pub fn unban_outcome(result: Result<(), Option<isize>>) -> UnbanOutcome {
-    match result {
-        Ok(()) => UnbanOutcome::Lifted,
-        Err(Some(UNKNOWN_BAN)) => UnbanOutcome::AlreadyLifted,
-        Err(_) => UnbanOutcome::Failed,
     }
 }
 
@@ -366,19 +326,6 @@ async fn purge_expired_data(app: &App) {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_lifted_ban_is_recorded_as_lifted() {
-        assert_eq!(unban_outcome(Ok(())), UnbanOutcome::Lifted);
-    }
-
-    #[test]
-    fn a_ban_discord_no_longer_has_is_recorded_as_already_lifted() {
-        assert_eq!(
-            unban_outcome(Err(Some(UNKNOWN_BAN))),
-            UnbanOutcome::AlreadyLifted
-        );
-    }
 
     #[test]
     fn rules_are_written_only_when_they_differ_from_what_is_stored() {
@@ -454,11 +401,5 @@ mod tests {
         for run in &guidelines_runs {
             assert!(!rules_runs.contains(run), "both run at {run:?}");
         }
-    }
-
-    #[test]
-    fn any_other_refusal_is_retried_later() {
-        assert_eq!(unban_outcome(Err(Some(50_013))), UnbanOutcome::Failed);
-        assert_eq!(unban_outcome(Err(None)), UnbanOutcome::Failed);
     }
 }

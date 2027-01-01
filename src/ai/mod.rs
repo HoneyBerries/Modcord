@@ -28,8 +28,8 @@ const STAFF_PERMISSIONS: Permissions = Permissions::ADMINISTRATOR
     .union(Permissions::MANAGE_MESSAGES);
 
 /// Whether the model is told that a member is staff. `permissions` are the server-wide ones.
-pub fn is_staff(is_owner: bool, permissions: Permissions) -> bool {
-    is_owner || permissions.intersects(STAFF_PERMISSIONS)
+pub fn is_staff(permissions: Permissions) -> bool {
+    permissions.intersects(STAFF_PERMISSIONS)
 }
 
 /// A message as it is queued and shown to the model.
@@ -325,8 +325,7 @@ mod tests {
     }
 
     #[test]
-    fn staff_are_the_owner_and_anyone_who_can_moderate() {
-        assert!(is_staff(true, Permissions::empty()));
+    fn staff_are_anyone_who_can_moderate() {
         for permission in [
             Permissions::ADMINISTRATOR,
             Permissions::MANAGE_GUILD,
@@ -335,10 +334,9 @@ mod tests {
             Permissions::MODERATE_MEMBERS,
             Permissions::MANAGE_MESSAGES,
         ] {
-            assert!(is_staff(false, permission | Permissions::SEND_MESSAGES));
+            assert!(is_staff(permission | Permissions::SEND_MESSAGES));
         }
         assert!(!is_staff(
-            false,
             Permissions::SEND_MESSAGES | Permissions::MANAGE_CHANNELS
         ));
     }

@@ -30,8 +30,6 @@ pub fn all() -> Vec<Command<Data, Error>> {
 
 /// Buttons, select menus and modals. Each module acts only on its own custom ids.
 pub async fn interaction(app: &Arc<App>, ctx: &Context, interaction: &Interaction) {
-    general::interaction(app, ctx, interaction).await;
     settings::interaction(app, ctx, interaction).await;
-    moderation::interaction(app, ctx, interaction).await;
     appeal::interaction(app, ctx, interaction).await;
 }

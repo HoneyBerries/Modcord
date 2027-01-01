@@ -78,20 +78,16 @@ pub async fn execute(app: &App, ctx: &Context, action: &Action) -> bool {
     applied && messages_removed
 }
 
-/// Sends `message` to `user` by direct message. Returns whether it was delivered; a failure is logged.
-pub async fn dm(ctx: &Context, user: UserId, message: CreateMessage) -> bool {
+/// Sends `message` to `user` by direct message. A failure is logged.
+pub async fn dm(ctx: &Context, user: UserId, message: CreateMessage) {
     let sent: serenity::Result<()> = async {
         let channel = timed(WRITE_TIMEOUT, user.create_dm_channel(ctx)).await?;
         timed(WRITE_TIMEOUT, channel.send_message(ctx, message)).await?;
         Ok(())
     }
     .await;
-    match sent {
-        Ok(()) => true,
-        Err(error) => {
-            warn!(user = %user, "could not send a direct message: {error}");
-            false
-        }
+    if let Err(error) = sent {
+        warn!(user = %user, "could not send a direct message: {error}");
     }
 }
 
@@ -153,7 +149,7 @@ async fn apply(http: &Http, limit: Duration, action: &Action) -> serenity::Resul
 
 /// Whether a failed `kind` was refused by Discord itself. Only a ban or a timeout is reversed on a refusal:
 /// the other kinds have nothing to lift.
-pub(crate) fn refused_outright(kind: ActionType, error: &serenity::Error) -> bool {
+fn refused_outright(kind: ActionType, error: &serenity::Error) -> bool {
     matches!(kind, ActionType::Ban | ActionType::Timeout) && is_refusal(error)
 }
 
@@ -232,7 +228,7 @@ pub(crate) fn audit_reason(reason: &str) -> String {
 }
 
 /// When a timeout started at `now` with `secs` seconds ends. Only a positive duration can time out.
-pub(crate) fn timeout_until(now: DateTime<Utc>, secs: i64) -> Option<DateTime<Utc>> {
+fn timeout_until(now: DateTime<Utc>, secs: i64) -> Option<DateTime<Utc>> {
     if secs <= 0 {
         return None;
     }
@@ -240,7 +236,7 @@ pub(crate) fn timeout_until(now: DateTime<Utc>, secs: i64) -> Option<DateTime<Ut
 }
 
 /// The audit-log notice for an action that could not be applied.
-pub(crate) fn failure_notice(kind: ActionType, user: UserId) -> String {
+fn failure_notice(kind: ActionType, user: UserId) -> String {
     format!(
         "⚠️ Could not {} <@{user}>: the Modcord role is too low or lacks permission. Run `/setup` to diagnose.",
         kind.db_name()

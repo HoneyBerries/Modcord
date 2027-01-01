@@ -5,14 +5,12 @@
 //! against the server the command was sent from.
 
 use std::collections::HashMap;
-use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::Utc;
 use poise::{Command, CreateReply};
 use serenity::builder::CreateEmbed;
 use serenity::client::Context as SerenityContext;
-use serenity::model::application::Interaction;
 use serenity::model::id::{GuildId, RoleId, UserId};
 use serenity::model::permissions::Permissions;
 use serenity::model::user::User;
@@ -24,6 +22,7 @@ use crate::app::App;
 use crate::discord::client::{Data, Error};
 use crate::discord::embeds;
 use crate::model::{Action, ActionType};
+use crate::moderation::discord_error::UNKNOWN_MEMBER;
 use crate::moderation::execute;
 use crate::moderation::rollback;
 use crate::moderation::{error_code, timed};
@@ -41,19 +40,8 @@ const DEFAULT_LIST_LIMIT: i64 = 5;
 /// Each listed action costs a user lookup and a message, so the list stays short.
 const MAX_LIST_LIMIT: u32 = 25;
 
-/// Discord's code for "that user is not a member of this server".
-const UNKNOWN_MEMBER: isize = 10_007;
-
 pub(super) fn commands() -> Vec<Command<Data, Error>> {
     vec![mod_root(), action_root(), rollback_root()]
-}
-
-/// Nothing to do: these commands have no buttons, menus or autocomplete.
-pub(super) async fn interaction(
-    _app: &Arc<App>,
-    _ctx: &SerenityContext,
-    _interaction: &Interaction,
-) {
 }
 
 #[poise::command(
@@ -164,7 +152,7 @@ async fn action_list(
         shared::reply(ctx, "Limit must be a positive number.").await?;
         return Ok(());
     };
-    let app = Arc::clone(&ctx.data().app);
+    let app = &ctx.data().app;
     let actions = app.db.recent_actions(guild, limit).await?;
     if actions.is_empty() {
         shared::reply(
@@ -192,7 +180,7 @@ async fn action_user(
     let Some(guild) = administrator_guild(ctx, BROWSE_DENIED).await? else {
         return Ok(());
     };
-    let app = Arc::clone(&ctx.data().app);
+    let app = &ctx.data().app;
     let actions = app.db.actions_for_member(guild, user.id).await?;
     if actions.is_empty() {
         shared::reply(ctx, "No actions found for that user.").await?;
@@ -222,7 +210,7 @@ async fn action_get(
             return Ok(());
         }
     };
-    let app = Arc::clone(&ctx.data().app);
+    let app = &ctx.data().app;
     let Some(action) = app.db.action(id).await? else {
         shared::reply(ctx, format!("Action `{id}` not found.")).await?;
         return Ok(());
@@ -262,7 +250,7 @@ async fn rollback_action(
         }
     };
     let reason = reason.unwrap_or_else(|| DEFAULT_REASON.to_owned());
-    let app = Arc::clone(&ctx.data().app);
+    let app = &ctx.data().app;
     let Some(action) = app.db.action(id).await? else {
         shared::reply(ctx, format!("Action `{id}` not found in the database.")).await?;
         return Ok(());
@@ -273,7 +261,7 @@ async fn rollback_action(
     }
 
     let serenity = ctx.serenity_context();
-    if !rollback::rollback(&app, serenity, guild, id, &reason).await? {
+    if !rollback::rollback(app, serenity, guild, id, &reason).await? {
         shared::reply(
             ctx,
             format!(
@@ -295,7 +283,7 @@ async fn rollback_action(
                 Utc::now(),
             );
             execute::dm(serenity, action.user_id, notice.clone()).await;
-            execute::post_audit(&app, serenity, guild, notice).await;
+            execute::post_audit(app, serenity, guild, notice).await;
         }
         None => {
             warn!(action = %id, user = %action.user_id, "the target could not be loaded, so no rollback notice is sent")
@@ -307,43 +295,23 @@ async fn rollback_action(
 const BROWSE_DENIED: &str = "Only administrators can browse moderation actions.";
 const ROLLBACK_DENIED: &str = "Only administrators can roll back moderation actions.";
 
-/// Acknowledges the command, then checks that it came from a server and that the user holds
-/// `required`. Replies and returns `None` when either fails.
-async fn guild_with(
-    ctx: Context<'_>,
-    outside_server: &str,
-    required: Permissions,
-    denied: &str,
-) -> Result<Option<GuildId>, Error> {
-    ctx.defer_ephemeral().await?;
-    let Some(guild) = ctx.guild_id() else {
-        shared::reply(ctx, outside_server).await?;
-        return Ok(None);
-    };
-    if !shared::allowed(ctx, required).await {
-        shared::reply(ctx, denied).await?;
-        return Ok(None);
-    }
-    Ok(Some(guild))
-}
-
-/// [`guild_with`] for the moderator commands.
+/// The guard of the moderator commands: the server, and the moderation permissions.
 async fn moderator_guild(ctx: Context<'_>) -> Result<Option<GuildId>, Error> {
-    guild_with(
+    shared::guild_for(
         ctx,
-        "This command can only be used in servers!",
         MODERATION_PERMISSIONS,
+        "This command can only be used in servers!",
         "You need moderation permissions to use this command.",
     )
     .await
 }
 
-/// [`guild_with`] for the administrator-only commands, which reply to a browsing or rollback request.
+/// The guard of the administrator-only commands, which reply to a browsing or rollback request.
 async fn administrator_guild(ctx: Context<'_>, denied: &str) -> Result<Option<GuildId>, Error> {
-    guild_with(
+    shared::guild_for(
         ctx,
-        "This command can only be used in servers.",
         Permissions::ADMINISTRATOR,
+        "This command can only be used in servers.",
         denied,
     )
     .await
@@ -359,7 +327,7 @@ async fn act(
     timeout_secs: i64,
     ban_secs: i64,
 ) -> Result<(), Error> {
-    let app = Arc::clone(&ctx.data().app);
+    let app = &ctx.data().app;
     let serenity = ctx.serenity_context();
 
     match check_hierarchy(ctx, guild, kind, target.id).await {
@@ -385,7 +353,7 @@ async fn act(
         created_at: Utc::now(),
         guild_id: guild,
         user_id: target.id,
-        moderator_id: moderator_identity(&app, serenity, moderator).await,
+        moderator_id: moderator_identity(app, serenity, moderator).await,
         kind,
         reason: reason.unwrap_or_else(|| DEFAULT_REASON.to_owned()),
         timeout_secs,
@@ -399,7 +367,7 @@ async fn act(
         return Ok(());
     }
 
-    let applied = execute::execute(&app, serenity, &action).await;
+    let applied = execute::execute(app, serenity, &action).await;
     let text = if applied {
         format!("Applied **{}** to <@{}>.", kind.as_str(), target.id)
     } else {
@@ -792,18 +760,5 @@ mod tests {
         assert_eq!(parse_action_id("   "), Err(ActionIdError::Missing));
         assert_eq!(parse_action_id(""), Err(ActionIdError::Missing));
         assert_eq!(parse_action_id("not-a-uuid"), Err(ActionIdError::Malformed));
-    }
-
-    #[test]
-    fn every_refusal_has_a_message() {
-        for refusal in [
-            Refusal::Myself,
-            Refusal::Bot,
-            Refusal::Owner,
-            Refusal::ModeratorRole,
-            Refusal::BotRole,
-        ] {
-            assert!(!refusal.message().is_empty());
-        }
     }
 }

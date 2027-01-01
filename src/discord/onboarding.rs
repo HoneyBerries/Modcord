@@ -220,7 +220,7 @@ async fn create_audit_channel(ctx: &Context, guild: GuildId, layout: &Layout) ->
 }
 
 /// The text channel that best matches the rules naming pattern, or `None` when none match.
-pub fn pick_rules_channel(channels: &[TextChannelInfo]) -> Option<ChannelId> {
+fn pick_rules_channel(channels: &[TextChannelInfo]) -> Option<ChannelId> {
     pick_best(
         channels,
         |name| RULES_NAME.is_match(name),
@@ -229,7 +229,7 @@ pub fn pick_rules_channel(channels: &[TextChannelInfo]) -> Option<ChannelId> {
 }
 
 /// The text channel that best matches the audit log naming pattern, or `None` when none match.
-pub fn pick_audit_channel(channels: &[TextChannelInfo]) -> Option<ChannelId> {
+fn pick_audit_channel(channels: &[TextChannelInfo]) -> Option<ChannelId> {
     pick_best(
         channels,
         |name| AUDIT_NAME.is_match(name),
@@ -255,7 +255,7 @@ fn pick_best(
 }
 
 /// How well a rules channel name fits, penalising long names and channels low in the sidebar.
-pub fn rules_score(name: &str, position: u16) -> i64 {
+fn rules_score(name: &str, position: u16) -> i64 {
     let name = name.to_lowercase();
     let tier = match name.as_str() {
         "rules" => 10,
@@ -273,7 +273,7 @@ pub fn rules_score(name: &str, position: u16) -> i64 {
 }
 
 /// How well an audit log channel name fits, penalising long names.
-pub fn audit_score(name: &str) -> i64 {
+fn audit_score(name: &str) -> i64 {
     let name = name.to_lowercase();
     let has_log = name.contains("log");
     let tier = match name.as_str() {

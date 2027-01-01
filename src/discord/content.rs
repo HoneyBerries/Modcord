@@ -4,11 +4,12 @@ use std::num::NonZeroU64;
 use std::sync::LazyLock;
 
 use regex::{Captures, Regex};
+use serenity::client::Context;
 use serenity::model::channel::{
     Attachment, Embed, Message, MessageFlags, MessageReferenceKind, MessageType,
 };
 use serenity::model::guild::Guild;
-use serenity::model::id::{ChannelId, RoleId, UserId};
+use serenity::model::id::{ChannelId, GuildId, RoleId, UserId};
 use serenity::model::user::User;
 
 use crate::ai::{ChatMessage, Image, RepliedTo, Reply};
@@ -25,6 +26,25 @@ static MARKUP: LazyLock<Regex> = LazyLock::new(|| {
     ))
     .expect("the pattern is valid")
 });
+
+/// The most characters Discord accepts in one message's content.
+pub const MESSAGE_CHARS: usize = 2000;
+
+/// How many messages of a rules channel are read.
+pub const RULES_MESSAGE_LIMIT: u8 = 100;
+
+/// The rules as the model reads them: each message's text and embeds, oldest first, with blank messages
+/// left out.
+pub fn rules_text(ctx: &Context, guild: GuildId, newest_first: &[Message]) -> String {
+    let server = ctx.cache.guild(guild);
+    newest_first
+        .iter()
+        .rev()
+        .map(|message| chat_message(message, &server.as_deref()).content)
+        .filter(|text| !text.trim().is_empty())
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
 
 /// The names behind the ids in a message. An id that is not known is left as written.
 pub trait Names {
