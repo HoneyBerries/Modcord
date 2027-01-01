@@ -162,6 +162,7 @@ Each job skips its run with a warning if the database does not answer a ping.
 - `tests/live_llm.rs`: asks the real model with the bundled settings and system prompt. It skips unless
   `MODCORD_LIVE_LLM=1` and `OPENAI_API_KEY` are set. It ignores `config/app_config.yml`: the endpoint defaults
   to W&B Inference, so override with `MODCORD_LIVE_LLM_BASE_URL` and `MODCORD_LIVE_LLM_MODEL` for another key.
+  The GIF test also needs `MODCORD_LIVE_LLM_VIDEO=1` and a model that takes video.
 - `tests/fixtures/liquibase_v21.sql`: a real dump of a Liquibase-migrated database at v21, used to test the takeover.
 
 ## CI and releases

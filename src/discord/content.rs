@@ -15,7 +15,8 @@ use serenity::model::user::User;
 use crate::ai::{ChatMessage, Media, MediaKind, RepliedTo, Reply};
 
 const REPLY_PREVIEW_CHARS: usize = 200;
-const IMAGE_EXTENSIONS: [&str; 7] = ["jpg", "jpeg", "png", "webp", "tiff", "svg", "apng"];
+/// Not TIFF or SVG: providers refuse them, and with them the whole request.
+const IMAGE_EXTENSIONS: [&str; 5] = ["jpg", "jpeg", "png", "webp", "apng"];
 const VIDEO_EXTENSIONS: [&str; 5] = ["gif", "mp4", "mov", "webm", "m4v"];
 
 static MARKUP: LazyLock<Regex> = LazyLock::new(|| {
@@ -538,6 +539,13 @@ mod tests {
     fn kind_of(filename: &str, width: Option<u32>) -> Option<MediaKind> {
         let read = read(json!({"attachments": [attachment(1, filename, width)]}));
         read.media.first().map(|item| item.kind)
+    }
+
+    #[test]
+    fn image_types_that_providers_refuse_are_left_out() {
+        for filename in ["scan.tiff", "logo.svg"] {
+            assert_eq!(kind_of(filename, Some(10)), None, "{filename}");
+        }
     }
 
     #[test]

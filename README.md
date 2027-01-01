@@ -129,7 +129,8 @@ dependencies.
 
 The live model test is off by default. It sends a real request and costs money. It uses the bundled
 settings, not your `config/app_config.yml`, and calls W&B Inference unless you set
-`MODCORD_LIVE_LLM_BASE_URL` and `MODCORD_LIVE_LLM_MODEL`:
+`MODCORD_LIVE_LLM_BASE_URL` and `MODCORD_LIVE_LLM_MODEL`. For a model that takes video,
+`MODCORD_LIVE_LLM_VIDEO=1` also runs the GIF test:
 
 ```bash
 MODCORD_LIVE_LLM=1 OPENAI_API_KEY=... cargo test --test live_llm -- --include-ignored --nocapture

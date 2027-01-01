@@ -40,7 +40,7 @@ async fn the_configured_model_follows_the_test_action_overrides() -> Result<()> 
         .with_test_writer()
         .init();
 
-    let config = bundled_config()?;
+    let config = bundled_config("actions")?;
     println!("Asking {} at {}", config.ai.model_name, config.ai.base_url);
     let llm = Llm::new(&config.ai, &key)?;
     let preferences = GuildPreferences::new(GUILD);
@@ -90,15 +90,15 @@ fn live_key() -> Option<String> {
 }
 
 #[tokio::test]
-#[ignore = "calls the real model; set MODCORD_LIVE_LLM=1, OPENAI_API_KEY and MODCORD_LIVE_LLM_MODEL"]
+#[ignore = "calls the real model; set MODCORD_LIVE_LLM=1, MODCORD_LIVE_LLM_VIDEO=1 and OPENAI_API_KEY"]
 async fn the_configured_model_takes_a_linked_gif() -> Result<()> {
-    // The default model takes no video, so one has to be named.
-    let named = std::env::var("MODCORD_LIVE_LLM_MODEL").is_ok_and(|model| !model.is_empty());
-    let Some(key) = live_key().filter(|_| named) else {
-        println!("Skipped: also set MODCORD_LIVE_LLM_MODEL to a model that takes video");
+    // Asked for separately, because many models take no video, the default one included.
+    let wanted = std::env::var("MODCORD_LIVE_LLM_VIDEO").is_ok_and(|value| value == "1");
+    let Some(key) = live_key().filter(|_| wanted) else {
+        println!("Skipped: also set MODCORD_LIVE_LLM_VIDEO=1 and name a model that takes video");
         return Ok(());
     };
-    let config = bundled_config()?;
+    let config = bundled_config("gif")?;
     println!("Asking {} at {}", config.ai.model_name, config.ai.base_url);
     let llm = Llm::new(&config.ai, &key)?;
     let preferences = GuildPreferences::new(GUILD);
@@ -127,10 +127,11 @@ async fn the_configured_model_takes_a_linked_gif() -> Result<()> {
     Ok(())
 }
 
-/// The settings a fresh install starts with, plus the ones it has to fill in.
-fn bundled_config() -> Result<Config> {
-    let base =
-        Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("live_llm-{}", std::process::id()));
+/// The settings a fresh install starts with, plus the ones it has to fill in. The tests run at the
+/// same time, so each names a directory of its own.
+fn bundled_config(test: &str) -> Result<Config> {
+    let base = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("live_llm-{test}-{}", std::process::id()));
     config::create_missing_files(&base)?;
     let setting = |name: &str, default: &str| {
         std::env::var(name)
