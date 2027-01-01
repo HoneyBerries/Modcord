@@ -91,6 +91,9 @@ async fn serve(app: &Arc<App>, http: Http, ready: Option<oneshot::Sender<()>>) -
                 mention_as_prefix: false,
                 ..Default::default()
             },
+            // Poise runs commands before the event handler sees their interaction, so the test run is
+            // refused here as well as there.
+            command_check: Some(not_in_test_run),
             // Nothing checks owner-only access, so the application lookup is not needed.
             initialize_owners: false,
             ..Default::default()
@@ -308,6 +311,12 @@ fn on_event<'a>(
         }
         Ok(())
     })
+}
+
+/// Refuses every slash command during `--runtest`, which only registers the commands. A refused
+/// command is not answered, so it makes no Discord call at all.
+fn not_in_test_run(ctx: poise::Context<'_, Data, Error>) -> BoxFuture<'_, Result<bool, Error>> {
+    Box::pin(async move { Ok(!ctx.data().app.run_test) })
 }
 
 fn on_error(error: FrameworkError<'_, Data, Error>) -> BoxFuture<'_, ()> {

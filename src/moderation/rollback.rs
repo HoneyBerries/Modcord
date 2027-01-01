@@ -9,8 +9,9 @@ use serenity::model::id::GuildId;
 use tracing::{info, warn};
 use uuid::Uuid;
 
+use super::discord_error::UNKNOWN_BAN;
 use super::execute::audit_reason;
-use super::timed;
+use super::{error_code, timed};
 use crate::app::App;
 use crate::model::{Action, ActionType};
 
@@ -56,12 +57,20 @@ async fn reverse(
 ) -> serenity::Result<()> {
     match action.kind {
         ActionType::Ban => {
-            timed(
+            let lifted = timed(
                 limit,
                 ctx.http
                     .remove_ban(action.guild_id, action.user_id, Some(audit)),
             )
-            .await
+            .await;
+            match lifted {
+                // A moderator already lifted the ban by hand, so there is nothing left to undo.
+                Err(error) if error_code(&error) == Some(UNKNOWN_BAN) => {
+                    info!(action = %action.id, "the ban was already lifted on Discord");
+                    Ok(())
+                }
+                other => other,
+            }
         }
         ActionType::Timeout => {
             let edit = EditMember::new()

@@ -15,7 +15,8 @@ use chrono::{DateTime, TimeDelta, Utc};
 use modcord::model::{Action, ActionType, Exempt};
 use serde_json::{Value, json};
 use uuid::Uuid;
-use wiremock::ResponseTemplate;
+use wiremock::matchers::{method, path_regex};
+use wiremock::{Mock, ResponseTemplate};
 
 use support::discord::{
     self, ALICE, AUDIT, BOB, BOT, CHARLIE, DM, GENERAL, GUILD, MANAGE_GUILD, MODERATOR,
@@ -694,5 +695,74 @@ async fn a_purge_whose_replacement_cannot_be_created_deletes_nothing() -> Result
         "the channel must not be deleted: {:?}",
         lines(&calls)
     );
+    harness.shutdown().await
+}
+
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn a_test_run_refuses_a_mutating_command_without_any_discord_call() -> Result<()> {
+    // `--runtest` only registers the commands. A purge that reached its handler would create a
+    // replacement channel first, so any call made here is the bug.
+    let harness = Harness::start_with(true).await?;
+    let admin = discord::member(MODERATOR, "Moderator", &[], MANAGE_GUILD);
+
+    let mark = harness.mark().await;
+    harness.interact(discord::debug_purge(6_001, &admin, GENERAL));
+    tokio::time::sleep(Duration::from_secs(1)).await;
+
+    let calls = harness.mutations_since(mark).await;
+    assert!(
+        calls.is_empty(),
+        "a test run made calls: {:?}",
+        lines(&calls)
+    );
+    harness.shutdown().await
+}
+
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn accepting_an_appeal_for_a_ban_already_lifted_by_hand_succeeds() -> Result<()> {
+    let harness = Harness::start().await?;
+    harness.save_preferences(&set_up_preferences(true)).await?;
+    // Discord answers "Unknown Ban" when the ban is already gone, as it is after a manual unban.
+    // This mock outranks the generic one from the harness.
+    Mock::given(method("DELETE"))
+        .and(path_regex(r"^/api/v10/guilds/\d+/bans/\d+$"))
+        .respond_with(
+            ResponseTemplate::new(404)
+                .set_body_json(json!({"code": 10026, "message": "Unknown Ban"})),
+        )
+        .with_priority(1)
+        .mount(&harness.discord)
+        .await;
+
+    let action = banned_alice();
+    harness.app.db.record_action(&action).await?;
+    let appeal = harness
+        .app
+        .db
+        .create_appeal(GUILD.into(), ALICE.into(), action.id, "it was a mistake")
+        .await?
+        .expect("the appeal is stored");
+
+    let admin = discord::member(MODERATOR, "Moderator", &[], ADMINISTRATOR);
+    let panel = discord::message(
+        7_001,
+        AUDIT,
+        &discord::user(BOT, "modcord-test", true),
+        "appeal",
+        Utc::now(),
+    );
+    let mark = harness.mark().await;
+    harness.interact(discord::button_press(
+        6_001,
+        &admin,
+        &format!("appeal:accept:{appeal}"),
+        &panel,
+    ));
+    replied_with(&harness, mark, "Appeal accepted.").await;
+
+    assert!(harness.app.db.action_reversed(action.id).await?);
+    assert!(harness.app.db.open_appeals(GUILD.into()).await?.is_empty());
     harness.shutdown().await
 }

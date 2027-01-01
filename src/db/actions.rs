@@ -173,7 +173,8 @@ impl Db {
     /// Marks an action as undone. Reversing it again replaces the earlier note. Any appeal still open
     /// about the action is closed in the same statement, because there is nothing left to appeal.
     pub async fn record_reversal(&self, action_id: Uuid, reason: &str) -> Result<()> {
-        self.run("record a reversal", async |connection| {
+        self.transaction("record a reversal", async |connection| {
+            lock_action(connection, action_id).await?;
             sqlx::query(
                 "WITH reversal AS ( \
                     INSERT INTO guild_moderation_action_reversals (action_id, reason) \
@@ -257,6 +258,19 @@ pub(super) fn from_row(row: &PgRow) -> sqlx::Result<Option<Action>> {
         ban_secs: row.try_get("ban_duration")?,
         deletions: Vec::new(),
     }))
+}
+
+/// Locks the action's row until the transaction ends. Recording a reversal and creating an appeal both
+/// take this lock first, so neither can commit between the other's check and its insert.
+pub(super) async fn lock_action(
+    connection: &mut PgConnection,
+    action_id: Uuid,
+) -> sqlx::Result<()> {
+    sqlx::query("SELECT 1 FROM guild_moderation_actions WHERE action_id = $1 FOR UPDATE")
+        .bind(action_id)
+        .fetch_optional(connection)
+        .await?;
+    Ok(())
 }
 
 pub(super) async fn attach_deletions(

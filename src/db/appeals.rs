@@ -40,8 +40,9 @@ macro_rules! select_pending_appeals {
 
 impl Db {
     /// Fails with [`Gone`](super::Gone) if the action or its server is no longer stored. Returns `None`
-    /// if the action has been reversed, in which case nothing is stored. The check and the insert are
-    /// one statement, so a reversal cannot slip in between them.
+    /// if the action has been reversed, in which case nothing is stored. The action's row is locked
+    /// first, and a reversal takes the same lock, so a reversal cannot commit between the check and the
+    /// insert.
     pub async fn create_appeal(
         &self,
         guild: GuildId,
@@ -50,7 +51,8 @@ impl Db {
         reason: &str,
     ) -> Result<Option<Uuid>> {
         let appeal_id = Uuid::new_v4();
-        self.run("create an appeal", async |connection| {
+        self.transaction("create an appeal", async |connection| {
+            actions::lock_action(connection, action_id).await?;
             let stored: Option<Uuid> = sqlx::query_scalar(
                 "INSERT INTO moderation_appeals (appeal_id, guild_id, user_id, action_id, reason) \
                  SELECT $1::UUID, $2::BIGINT, $3::BIGINT, $4::UUID, $5::TEXT \
