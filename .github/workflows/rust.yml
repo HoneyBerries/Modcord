@@ -124,6 +124,14 @@ jobs:
       - name: Build the bot
         run: cargo build --locked
 
+      # The bundled file leaves the endpoint and model for each install to fill in
+      - name: Write the settings
+        run: |
+          mkdir -p config
+          sed -e 's|^  base_url: ""|  base_url: "https://api.inference.wandb.ai/v1"|' \
+              -e 's|^  model_name: ""|  model_name: "deepseek-ai/DeepSeek-V4.1-Flash"|' \
+              resources/app_config.yml > config/app_config.yml
+
       - name: Start the bot until it is ready
         env:
           DISCORD_BOT_TOKEN: ${{ secrets.DISCORD_BOT_TOKEN }}

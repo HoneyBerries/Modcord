@@ -118,6 +118,7 @@ impl Harness {
             ("queue_duration", "0.5".to_owned()),
             ("num_history_context_messages", "0".to_owned()),
             ("base_url", format!("\"{}/v1\"", llm.uri())),
+            ("model_name", "\"test-model\"".to_owned()),
             ("api_request_timeout", "10".to_owned()),
         ]
         .into_iter()

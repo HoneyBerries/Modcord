@@ -16,9 +16,13 @@ use url::Url;
 
 pub const CONFIG_FILE: &str = "config/app_config.yml";
 pub const SYSTEM_PROMPT_FILE: &str = "config/system_prompt.md";
+pub const SERVER_RULES_FILE: &str = "config/server_rules.md";
+pub const CHANNEL_GUIDELINES_FILE: &str = "config/channel_guidelines.md";
 
 const DEFAULT_CONFIG: &str = include_str!("../resources/app_config.yml");
 const DEFAULT_SYSTEM_PROMPT: &str = include_str!("../resources/system_prompt.md");
+const DEFAULT_SERVER_RULES: &str = include_str!("../resources/server_rules.md");
+const DEFAULT_CHANNEL_GUIDELINES: &str = include_str!("../resources/channel_guidelines.md");
 const ENV_EXAMPLE: &str = include_str!("../.env.example");
 
 const DEFAULT_QUEUE_SIZE: i64 = 1000;
@@ -36,20 +40,55 @@ pub fn create_missing_files(base: &Path) -> Result<()> {
         (SYSTEM_PROMPT_FILE, DEFAULT_SYSTEM_PROMPT),
         (".env.example", ENV_EXAMPLE),
     ] {
-        let path = base.join(path);
-        match OpenOptions::new().write(true).create_new(true).open(&path) {
-            Ok(mut file) => {
-                file.write_all(contents.as_bytes())
-                    .with_context(|| format!("failed to write {}", path.display()))?;
-                tracing::info!("Created {}", path.display());
-            }
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(error) => {
-                return Err(error).with_context(|| format!("failed to create {}", path.display()));
-            }
+        write_if_missing(&base.join(path), contents)?;
+    }
+
+    // These two used to be keys in the configuration file. An install that still has them keeps
+    // its wording: it seeds the new file.
+    let old = fs::read_to_string(base.join(CONFIG_FILE))
+        .ok()
+        .and_then(|yaml| yaml_source(without_bom(&yaml)).ok());
+    for (path, key, default) in [
+        (
+            SERVER_RULES_FILE,
+            "generic_server_rules",
+            DEFAULT_SERVER_RULES,
+        ),
+        (
+            CHANNEL_GUIDELINES_FILE,
+            "generic_channel_guidelines",
+            DEFAULT_CHANNEL_GUIDELINES,
+        ),
+    ] {
+        let previous = old.as_ref().and_then(|old| old.get_string(key).ok());
+        let contents = previous
+            .as_deref()
+            .filter(|text| !text.trim().is_empty())
+            .unwrap_or(default);
+        write_if_missing(&base.join(path), contents)?;
+    }
+    Ok(())
+}
+
+fn write_if_missing(path: &Path, contents: &str) -> Result<()> {
+    match OpenOptions::new().write(true).create_new(true).open(path) {
+        Ok(mut file) => {
+            file.write_all(contents.as_bytes())
+                .with_context(|| format!("failed to write {}", path.display()))?;
+            tracing::info!("Created {}", path.display());
+        }
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(error) => {
+            return Err(error).with_context(|| format!("failed to create {}", path.display()));
         }
     }
     Ok(())
+}
+
+fn yaml_source(yaml: &str) -> Result<config::Config, config::ConfigError> {
+    config::Config::builder()
+        .add_source(File::from_str(yaml, FileFormat::Yaml))
+        .build()
 }
 
 /// Settings from the process environment and `.env`. The process environment wins, as it did in the
@@ -176,12 +215,19 @@ pub struct Config {
     pub moderation: ModerationConfig,
     pub retention: RetentionConfig,
     pub ai: AiConfig,
-    /// Used for servers without rules of their own.
+    /// Read from `config/server_rules.md`. Used for servers without rules of their own.
     pub generic_server_rules: String,
-    /// Used for channels without guidelines of their own.
+    /// Read from `config/channel_guidelines.md`. Used for channels without guidelines of their own.
     pub generic_channel_guidelines: String,
     /// The template read from `config/system_prompt.md`.
     pub system_prompt: String,
+}
+
+/// The settings that are whole text files of their own.
+struct Texts {
+    system_prompt: String,
+    server_rules: String,
+    channel_guidelines: String,
 }
 
 #[derive(Debug, Clone)]
@@ -235,28 +281,28 @@ impl Config {
             Ok(without_bom(&text).to_owned())
         };
         let yaml = read(CONFIG_FILE)?;
-        let system_prompt = read(SYSTEM_PROMPT_FILE)?;
-        ensure!(
-            !system_prompt.trim().is_empty(),
-            "{SYSTEM_PROMPT_FILE} is empty"
-        );
-        Self::parse(&yaml, system_prompt, env)
+        let read_text = |name: &str| -> Result<String> {
+            let text = read(name)?;
+            ensure!(!text.trim().is_empty(), "{name} is empty");
+            Ok(text)
+        };
+        let texts = Texts {
+            system_prompt: read_text(SYSTEM_PROMPT_FILE)?,
+            server_rules: read_text(SERVER_RULES_FILE)?.trim().to_owned(),
+            channel_guidelines: read_text(CHANNEL_GUIDELINES_FILE)?.trim().to_owned(),
+        };
+        Self::parse(&yaml, texts, env)
             .with_context(|| format!("invalid configuration in {CONFIG_FILE}"))
     }
 
-    fn parse(yaml: &str, system_prompt: String, env: &Env) -> Result<Self> {
-        let raw: RawConfig = config::Config::builder()
-            .add_source(File::from_str(yaml, FileFormat::Yaml))
-            .build()?
-            .try_deserialize()?;
+    fn parse(yaml: &str, texts: Texts, env: &Env) -> Result<Self> {
+        let raw: RawConfig = yaml_source(yaml)?.try_deserialize()?;
         let RawConfig {
             database,
             cache,
             moderation,
             retention,
             ai_settings,
-            generic_server_rules,
-            generic_channel_guidelines,
         } = raw;
         let retention = retention.unwrap_or_default();
 
@@ -266,20 +312,25 @@ impl Config {
                 .get("DB_USERNAME")
                 .map_or(database.username, str::to_owned),
         };
+        // Named together, so a new install is not sent round once per setting.
+        let blank: Vec<&str> = [
+            ("database.url", &database.url),
+            ("database.username", &database.username),
+            ("ai_settings.base_url", &ai_settings.base_url),
+            ("ai_settings.model_name", &ai_settings.model_name),
+        ]
+        .into_iter()
+        .filter(|(_, value)| value.trim().is_empty())
+        .map(|(key, _)| key)
+        .collect();
+        ensure!(blank.is_empty(), "fill in {}", blank.join(", "));
+
         crate::db::validate_url(&database.url).context("database.url")?;
-        ensure!(
-            !database.username.trim().is_empty(),
-            "database.username must not be blank"
-        );
 
         let base_url = ai_settings.base_url.trim().trim_end_matches('/').to_owned();
         ensure!(
             Url::parse(&base_url).is_ok_and(|url| url.has_host()),
             "ai_settings.base_url must be a URL with a scheme and a host"
-        );
-        ensure!(
-            !ai_settings.model_name.trim().is_empty(),
-            "ai_settings.model_name must not be blank"
         );
 
         Ok(Self {
@@ -351,9 +402,9 @@ impl Config {
                     .map(|effort| effort.trim().to_owned())
                     .filter(|effort| !effort.is_empty()),
             },
-            generic_server_rules,
-            generic_channel_guidelines,
-            system_prompt,
+            generic_server_rules: texts.server_rules,
+            generic_channel_guidelines: texts.channel_guidelines,
+            system_prompt: texts.system_prompt,
         })
     }
 }
@@ -383,8 +434,6 @@ struct RawConfig {
     moderation: RawModeration,
     retention: Option<RawRetention>,
     ai_settings: RawAi,
-    generic_server_rules: String,
-    generic_channel_guidelines: String,
 }
 
 #[derive(Deserialize)]
@@ -438,13 +487,45 @@ mod tests {
     }
 
     fn parse(yaml: &str) -> Result<Config> {
-        Config::parse(yaml, "prompt".into(), &env(&[], &[]))
+        Config::parse(yaml, texts(), &env(&[], &[]))
+    }
+
+    fn texts() -> Texts {
+        Texts {
+            system_prompt: "prompt".into(),
+            server_rules: "rules".into(),
+            channel_guidelines: "guidelines".into(),
+        }
+    }
+
+    /// The bundled configuration with the settings every install has to supply.
+    fn filled() -> String {
+        [
+            (r#"url: """#, r#"url: "postgresql://localhost/db""#),
+            (r#"username: """#, r#"username: "bot""#),
+            (r#"base_url: """#, r#"base_url: "http://llm/v1""#),
+            (r#"model_name: """#, r#"model_name: "model""#),
+        ]
+        .into_iter()
+        .fold(DEFAULT_CONFIG.to_owned(), |yaml, (blank, value)| {
+            let line = format!("  {blank}\n");
+            assert_eq!(yaml.matches(&line).count(), 1, "{blank}");
+            yaml.replace(&line, &format!("  {value}\n"))
+        })
+    }
+
+    /// A first start after which the required settings have been filled in.
+    fn installed() -> TempDir {
+        let base = TempDir::new();
+        create_missing_files(base.path()).unwrap();
+        fs::write(base.path().join(CONFIG_FILE), filled()).unwrap();
+        base
     }
 
     /// The bundled configuration with one line replaced.
     fn with_line(key: &str, replacement: &str) -> String {
         let mut replaced = 0;
-        let yaml = DEFAULT_CONFIG
+        let yaml = filled()
             .lines()
             .map(|line| {
                 if line.trim_start().starts_with(&format!("{key}:")) {
@@ -467,8 +548,7 @@ mod tests {
 
     #[test]
     fn bundled_files_are_written_once_and_load() {
-        let base = TempDir::new();
-        create_missing_files(base.path()).unwrap();
+        let base = installed();
         let config = Config::load(base.path(), &env(&[], &[])).unwrap();
 
         assert_eq!(config.moderation.queue_duration, Duration::from_secs(30));
@@ -481,8 +561,9 @@ mod tests {
         assert_eq!(config.retention.actions_days, 365);
         assert_eq!(config.retention.appeal_text_days, 90);
         assert_eq!(config.ai.request_timeout, Duration::from_secs(300));
-        assert_eq!(config.ai.reasoning_effort.as_deref(), Some("high"));
+        assert_eq!(config.ai.reasoning_effort, None);
         assert!(config.generic_server_rules.contains("Be respectful"));
+        assert_eq!(config.generic_channel_guidelines, "No specific guidelines.");
         assert!(config.system_prompt.contains("<|SERVER_RULES_INJECT|>"));
         assert!(config.system_prompt.contains("<|ALLOWED_ACTIONS_INJECT|>"));
         assert!(base.path().join(".env.example").is_file());
@@ -494,9 +575,50 @@ mod tests {
     }
 
     #[test]
-    fn a_byte_order_mark_at_the_start_of_any_settings_file_is_ignored() {
+    fn edited_default_rules_and_guidelines_are_used() {
+        let base = installed();
+        fs::write(base.path().join(SERVER_RULES_FILE), "\u{feff}No cats.\n").unwrap();
+        fs::write(base.path().join(CHANNEL_GUIDELINES_FILE), "Dogs only.\n").unwrap();
+        create_missing_files(base.path()).unwrap();
+        let config = Config::load(base.path(), &env(&[], &[])).unwrap();
+        assert_eq!(config.generic_server_rules, "No cats.");
+        assert_eq!(config.generic_channel_guidelines, "Dogs only.");
+    }
+
+    #[test]
+    fn rules_from_an_older_config_file_move_into_the_new_files() {
+        let base = TempDir::new();
+        fs::create_dir(base.path().join("config")).unwrap();
+        let old = format!(
+            "{}\ngeneric_server_rules: |\n  1. Our rule.\ngeneric_channel_guidelines: \"Ours.\"\n",
+            filled()
+        );
+        fs::write(base.path().join(CONFIG_FILE), old).unwrap();
+        create_missing_files(base.path()).unwrap();
+        let config = Config::load(base.path(), &env(&[], &[])).unwrap();
+        assert_eq!(config.generic_server_rules, "1. Our rule.");
+        assert_eq!(config.generic_channel_guidelines, "Ours.");
+    }
+
+    #[test]
+    fn a_fresh_install_is_told_every_setting_to_fill_in() {
         let base = TempDir::new();
         create_missing_files(base.path()).unwrap();
+        let error = Config::load(base.path(), &env(&[], &[])).unwrap_err();
+        let error = format!("{error:#}");
+        for key in [
+            "database.url",
+            "database.username",
+            "ai_settings.base_url",
+            "ai_settings.model_name",
+        ] {
+            assert!(error.contains(key), "{error}");
+        }
+    }
+
+    #[test]
+    fn a_byte_order_mark_at_the_start_of_any_settings_file_is_ignored() {
+        let base = installed();
         for name in [CONFIG_FILE, SYSTEM_PROMPT_FILE] {
             let path = base.path().join(name);
             let text = fs::read_to_string(&path).unwrap();
@@ -517,10 +639,16 @@ mod tests {
         let error = Config::load(base.path(), &env(&[], &[])).unwrap_err();
         assert!(format!("{error:#}").contains("app_config.yml"));
 
-        create_missing_files(base.path()).unwrap();
-        fs::write(base.path().join(SYSTEM_PROMPT_FILE), " \n").unwrap();
-        let error = Config::load(base.path(), &env(&[], &[])).unwrap_err();
-        assert!(error.to_string().contains("system_prompt.md is empty"));
+        for name in [
+            SYSTEM_PROMPT_FILE,
+            SERVER_RULES_FILE,
+            CHANNEL_GUIDELINES_FILE,
+        ] {
+            let base = installed();
+            fs::write(base.path().join(name), " \n").unwrap();
+            let error = Config::load(base.path(), &env(&[], &[])).unwrap_err();
+            assert!(error.to_string().contains(&format!("{name} is empty")));
+        }
     }
 
     #[test]
@@ -606,14 +734,11 @@ mod tests {
             let config = parse(&with_line("actions_days", replacement)).unwrap();
             assert_eq!(config.retention.actions_days, 365, "{replacement}");
         }
-        let section = DEFAULT_CONFIG.find("retention:").unwrap();
-        let next = DEFAULT_CONFIG.find("ai_settings:").unwrap();
+        let bundled = filled();
+        let section = bundled.find("retention:").unwrap();
+        let next = bundled.find("ai_settings:").unwrap();
         for retention in ["", "retention:\n"] {
-            let yaml = format!(
-                "{}{retention}{}",
-                &DEFAULT_CONFIG[..section],
-                &DEFAULT_CONFIG[next..]
-            );
+            let yaml = format!("{}{retention}{}", &bundled[..section], &bundled[next..]);
             assert_eq!(parse(&yaml).unwrap().retention.appeal_text_days, 90);
         }
     }
@@ -638,7 +763,7 @@ mod tests {
             ],
             &[("DB_URL", "postgresql://process/db")],
         );
-        let config = Config::parse(DEFAULT_CONFIG, "prompt".into(), &db).unwrap();
+        let config = Config::parse(&filled(), texts(), &db).unwrap();
         assert_eq!(config.database.url, "postgresql://process/db");
         assert_eq!(config.database.username, "someone");
     }

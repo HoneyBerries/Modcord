@@ -24,13 +24,20 @@ Never commit secrets. Keep them in `.env`, which is ignored by git.
 ## Configuration
 
 On first start the bot writes these files into `config/` (next to where it runs) if they are
-missing. Existing files are never overwritten:
+missing. Existing files are never overwritten. On a new install the bot then stops until you fill in
+`database.url`, `database.username`, `ai_settings.base_url` and `ai_settings.model_name`:
 
 - `config/app_config.yml`: database address, moderation timing, retention, and the model
   endpoint and name. Every key is commented in the file.
 - `config/system_prompt.md`: the instructions given to the model. It must keep the
   `<|ALLOWED_ACTIONS_INJECT|>` and `<|SERVER_RULES_INJECT|>` placeholders.
+- `config/server_rules.md`: the rules used for a server that has none of its own.
+- `config/channel_guidelines.md`: the guidelines used for a channel that has none of its own.
 - `.env.example`: a template for `.env`.
+
+Restart the bot after editing any of these. An older `app_config.yml` that still has
+`generic_server_rules` or `generic_channel_guidelines` has them copied into the two new files the
+first time; after that the keys are ignored.
 
 Secrets and overrides come from `.env` or from the environment. A variable already set in the
 environment wins over `.env`, and a blank value counts as unset.
