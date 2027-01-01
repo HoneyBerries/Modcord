@@ -14,6 +14,7 @@ use serenity::http::HttpError;
 /// The JSON error codes the moderation code tells apart.
 pub mod discord_error {
     pub const UNKNOWN_MESSAGE: isize = 10_008;
+    pub const UNKNOWN_BAN: isize = 10_026;
     pub const MISSING_PERMISSIONS: isize = 50_013;
 }
 

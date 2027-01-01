@@ -64,3 +64,49 @@ jobs:
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
           MODCORD_LIVE_LLM: "1"
         run: cargo test --locked --test live_llm -- --include-ignored --nocapture
+
+  discord-smoke:
+    # Connects a real bot, so it runs only on pushes and manual runs, never on pull requests
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    # Two live bots would fight over one gateway session
+    concurrency:
+      group: discord-live
+      cancel-in-progress: false
+    services:
+      postgres:
+        image: postgres:18-alpine
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      # Built without the secrets, so that dependencies' build scripts never see them
+      - name: Build the bot
+        run: cargo build --locked
+
+      - name: Start the bot until it is ready
+        env:
+          DISCORD_BOT_TOKEN: ${{ secrets.DISCORD_BOT_TOKEN }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          POSTGRES_DB_PASSWORD: postgres
+          DB_URL: postgresql://localhost:5432/postgres
+          DB_USERNAME: postgres
+        run: |
+          if [ -z "$DISCORD_BOT_TOKEN" ] || [ -z "$OPENAI_API_KEY" ]; then
+            echo "::error::The DISCORD_BOT_TOKEN and OPENAI_API_KEY secrets must be set"
+            exit 1
+          fi
+          cargo run --locked -- --runtest
