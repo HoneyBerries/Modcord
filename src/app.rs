@@ -1,5 +1,6 @@
 //! The state every part of the bot shares, handed out as an `Arc<App>`.
 
+use std::future::Future;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -58,7 +59,7 @@ impl App {
     /// A server that has never been set up has the default preferences.
     pub async fn preferences(&self, guild: GuildId) -> Result<GuildPreferences> {
         self.preferences
-            .get(&self.write_epoch, guild, async || {
+            .get(&self.write_epoch, guild, || async move {
                 Ok(self
                     .db
                     .preferences(guild)
@@ -76,7 +77,7 @@ impl App {
 
     pub async fn exemptions(&self, guild: GuildId) -> Result<Arc<Exemptions>> {
         self.exemptions
-            .get(&self.write_epoch, guild, async || {
+            .get(&self.write_epoch, guild, || async move {
                 Ok(Arc::new(self.db.exemptions(guild).await?))
             })
             .await
@@ -132,12 +133,18 @@ impl<T: Clone + Send + Sync + 'static> Settings<T> {
     /// Invalidating an entry cannot stop a load that began before the write from being stored
     /// after the invalidation, so an entry counts only if no write finished since it was read.
     /// Anything else is read again and the stale entry is dropped.
-    async fn get(
+    ///
+    /// `load` is a plain closure rather than an async closure because the future it returns must be
+    /// `Send`, and async closures do not let the compiler prove that for every caller.
+    async fn get<F>(
         &self,
         write_epoch: &AtomicU64,
         guild: GuildId,
-        load: impl AsyncFn() -> Result<T>,
-    ) -> Result<T> {
+        load: impl Fn() -> F,
+    ) -> Result<T>
+    where
+        F: Future<Output = Result<T>> + Send,
+    {
         loop {
             let epoch = write_epoch.load(Ordering::SeqCst);
             let stamped = self
@@ -177,9 +184,10 @@ mod tests {
         let settings = Settings::new(TTL);
         let epoch = AtomicU64::new(0);
         let loads = AtomicUsize::new(0);
-        let load = async || {
-            loads.fetch_add(1, Ordering::SeqCst);
-            Ok(7)
+        let loads_ref = &loads;
+        let load = || async move {
+            loads_ref.fetch_add(1, Ordering::SeqCst);
+            Ok::<_, anyhow::Error>(7)
         };
 
         assert_eq!(settings.get(&epoch, GUILD, load).await.unwrap(), 7);
@@ -197,8 +205,9 @@ mod tests {
         let settings = Settings::new(TTL);
         let epoch = AtomicU64::new(0);
         let attempts = AtomicUsize::new(0);
-        let load = async || {
-            if attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+        let attempts_ref = &attempts;
+        let load = || async move {
+            if attempts_ref.fetch_add(1, Ordering::SeqCst) == 0 {
                 Err(anyhow!("database is down"))
             } else {
                 Ok(3)
@@ -222,10 +231,11 @@ mod tests {
         let loads = AtomicUsize::new(0);
         let started = Notify::new();
         let release = Notify::new();
-        let load = async || {
-            if loads.fetch_add(1, Ordering::SeqCst) == 0 {
-                started.notify_one();
-                release.notified().await;
+        let (loads_ref, started_ref, release_ref) = (&loads, &started, &release);
+        let load = || async move {
+            if loads_ref.fetch_add(1, Ordering::SeqCst) == 0 {
+                started_ref.notify_one();
+                release_ref.notified().await;
                 Ok("before the write")
             } else {
                 Ok("after the write")
