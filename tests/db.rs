@@ -1236,3 +1236,76 @@ async fn wait_for(condition: impl Fn() -> bool) {
     .await
     .expect("condition was not reached in time");
 }
+
+/// A setup runs while `/preferences` may change the same row. The setup must write its two channels and
+/// nothing else, and only fill in channels that are still unset.
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn a_setup_stores_its_channels_without_reverting_other_settings() -> Result<()> {
+    let server = Server::start().await?;
+    let db = server.db().await?;
+    let guild = GuildId::new(21);
+    set_up(&db, &[21]).await?;
+
+    let changed = GuildPreferences {
+        ai_enabled: false,
+        appeals_enabled: false,
+        ..GuildPreferences::new(guild)
+    };
+    db.save_preferences(&changed).await?;
+
+    db.save_setup_channels(guild, Some(ChannelId::new(3)), Some(ChannelId::new(4)))
+        .await?;
+    let stored = db.preferences(guild).await?.unwrap();
+    assert_eq!(stored.rules_channel_id, Some(ChannelId::new(3)));
+    assert_eq!(stored.audit_log_channel_id, Some(ChannelId::new(4)));
+    assert!(!stored.ai_enabled);
+    assert!(!stored.appeals_enabled);
+
+    db.save_setup_channels(guild, Some(ChannelId::new(9)), Some(ChannelId::new(10)))
+        .await?;
+    let stored = db.preferences(guild).await?.unwrap();
+    assert_eq!(stored.rules_channel_id, Some(ChannelId::new(3)));
+    assert_eq!(stored.audit_log_channel_id, Some(ChannelId::new(4)));
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn a_server_guidelines_listing_covers_only_that_server() -> Result<()> {
+    let server = Server::start().await?;
+    let db = server.db().await?;
+    set_up(&db, &[1, 2]).await?;
+    for (guild, channel, text) in [(1, 5, Some("art")), (1, 6, None), (2, 7, Some("other"))] {
+        db.save_channel_guidelines(&ChannelGuidelines {
+            guild_id: GuildId::new(guild),
+            channel_id: ChannelId::new(channel),
+            text: text.map(str::to_owned),
+        })
+        .await?;
+    }
+
+    let mut listed = db.guild_channel_guidelines(GuildId::new(1)).await?;
+    listed.sort_by_key(|guidelines| guidelines.channel_id);
+    assert_eq!(
+        listed,
+        [
+            ChannelGuidelines {
+                guild_id: GuildId::new(1),
+                channel_id: ChannelId::new(5),
+                text: Some("art".into()),
+            },
+            ChannelGuidelines {
+                guild_id: GuildId::new(1),
+                channel_id: ChannelId::new(6),
+                text: None,
+            },
+        ]
+    );
+    assert!(
+        db.guild_channel_guidelines(GuildId::new(3))
+            .await?
+            .is_empty()
+    );
+    Ok(())
+}

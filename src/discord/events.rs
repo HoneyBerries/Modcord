@@ -29,7 +29,12 @@ pub async fn handle(app: &Arc<App>, ctx: &Context, event: &FullEvent) {
             guild_id,
             deleted_message_id,
             ..
-        } => on_message_delete(app, *guild_id, *deleted_message_id).await,
+        } => on_messages_deleted(app, *guild_id, &[*deleted_message_id]).await,
+        FullEvent::MessageDeleteBulk {
+            guild_id,
+            multiple_deleted_messages_ids,
+            ..
+        } => on_messages_deleted(app, *guild_id, multiple_deleted_messages_ids).await,
         FullEvent::GuildCreate { guild, is_new } => {
             if joined_server(*is_new) {
                 set_up_new_server(app, ctx, guild.id);
@@ -57,11 +62,44 @@ async fn on_message(app: &Arc<App>, ctx: &Context, message: &Message) {
     if !is_moderatable(message) {
         return;
     }
-    let roles = message
-        .member
-        .as_ref()
-        .map_or(&[][..], |member| member.roles.as_slice());
-    queue_if_not_excluded(app, ctx, guild, message, roles, None).await;
+    let exemptions = match app.exemptions(guild).await {
+        Ok(exemptions) => exemptions,
+        Err(error) => {
+            warn!(guild = %guild, "could not read the exclusions, so the message is ignored: {error:#}");
+            return;
+        }
+    };
+    let roles = match message_roles(
+        message
+            .member
+            .as_ref()
+            .map(|member| member.roles.as_slice()),
+        !exemptions.roles.is_empty(),
+    ) {
+        Some(roles) => roles,
+        None => {
+            let limit = app.config.moderation.discord_request_timeout;
+            match timed(limit, ctx.http.get_member(guild, message.author.id)).await {
+                Ok(member) => member.roles,
+                Err(error) => {
+                    warn!(guild = %guild, message = %message.id, "could not load the author's roles, so the message is ignored: {error}");
+                    return;
+                }
+            }
+        }
+    };
+    queue_if_not_excluded(app, ctx, guild, message, &roles, None).await;
+}
+
+/// The roles a message's author holds, as the message itself says. A message without member data does not
+/// say, so its roles are unknown: they are needed only when the server excludes some roles, and `None`
+/// means they must be fetched. Without that, no role can exclude the author, so none is assumed.
+pub fn message_roles(member_roles: Option<&[RoleId]>, excludes_roles: bool) -> Option<Vec<RoleId>> {
+    match member_roles {
+        Some(roles) => Some(roles.to_vec()),
+        None if excludes_roles => None,
+        None => Some(Vec::new()),
+    }
 }
 
 /// An edit matters only when the message is still in the window that the model is shown, and an
@@ -100,12 +138,18 @@ async fn on_message_update(app: &Arc<App>, ctx: &Context, event: &MessageUpdateE
     queue_if_not_excluded(app, ctx, guild, &message, &member.roles, Some(&member)).await;
 }
 
-async fn on_message_delete(app: &Arc<App>, guild: Option<GuildId>, message: MessageId) {
+/// Deleted messages leave the moderation queue when the server asks for that. A bulk deletion is the same
+/// as each message being deleted on its own.
+async fn on_messages_deleted(app: &Arc<App>, guild: Option<GuildId>, messages: &[MessageId]) {
     let Some(guild) = guild else {
         return;
     };
     match app.preferences(guild).await {
-        Ok(preferences) if preferences.remove_on_delete => app.queues.remove(guild, message),
+        Ok(preferences) if preferences.remove_on_delete => {
+            for message in messages {
+                app.queues.remove(guild, *message);
+            }
+        }
         Ok(_) => {}
         Err(error) => {
             warn!(guild = %guild, "could not read the settings, so a deleted message stays queued: {error:#}");
@@ -120,6 +164,8 @@ async fn on_guild_removed(app: &Arc<App>, guild: GuildId, unavailable: bool) {
         debug!(guild = %guild, "a server went unavailable, so its data is kept");
         return;
     }
+    // Held like a setup, so a setup that is under way cannot store settings after the purge.
+    let _turn = app.onboarding.lock().await;
     app.queues.evict(guild);
     if let Err(error) = app.db.purge_guild(guild).await {
         error!(guild = %guild, "could not purge the data of a server the bot has left: {error:#}");
@@ -127,7 +173,19 @@ async fn on_guild_removed(app: &Arc<App>, guild: GuildId, unavailable: bool) {
     app.forget_guild(guild).await;
 }
 
+/// Drops an exclusion of a role or member that has gone. Only an exclusion that is stored is deleted, so
+/// a departure in a server without one costs no database write.
 async fn forget_exemption(app: &Arc<App>, guild: GuildId, target: Exempt) {
+    let exemptions = match app.exemptions(guild).await {
+        Ok(exemptions) => exemptions,
+        Err(error) => {
+            error!(guild = %guild, "could not read the exclusions, so none is removed: {error:#}");
+            return;
+        }
+    };
+    if !exemptions.lists(target) {
+        return;
+    }
     if let Err(error) = app.remove_exemption(guild, target).await {
         error!(guild = %guild, "could not remove an exclusion for a deleted role or departed member: {error:#}");
     }
@@ -251,6 +309,15 @@ mod tests {
             now,
             Duration::from_secs(60)
         ));
+    }
+
+    #[test]
+    fn a_message_without_member_data_has_unknown_roles_only_when_roles_are_excluded() {
+        let held = [RoleId::new(5)];
+        assert_eq!(message_roles(Some(&held), true), Some(vec![RoleId::new(5)]));
+        assert_eq!(message_roles(Some(&[]), true), Some(Vec::new()));
+        assert_eq!(message_roles(None, true), None);
+        assert_eq!(message_roles(None, false), Some(Vec::new()));
     }
 
     #[test]

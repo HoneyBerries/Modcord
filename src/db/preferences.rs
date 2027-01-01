@@ -25,6 +25,33 @@ impl Db {
         .await
     }
 
+    /// Stores the channels a server setup chose. A channel that is already set keeps its value, so a setup
+    /// fills in only what is still unset. Nothing else in the row is written, so a change made by
+    /// `/preferences` while the setup was running survives it.
+    pub async fn save_setup_channels(
+        &self,
+        guild: GuildId,
+        rules_channel: Option<ChannelId>,
+        audit_log_channel: Option<ChannelId>,
+    ) -> Result<()> {
+        self.run("save a server's setup channels", async |connection| {
+            sqlx::query(
+                "INSERT INTO guild_preferences (guild_id, rules_channel_id, audit_log_channel_id) \
+                 VALUES ($1, $2, $3) \
+                 ON CONFLICT (guild_id) DO UPDATE SET \
+                    rules_channel_id = COALESCE(guild_preferences.rules_channel_id, EXCLUDED.rules_channel_id), \
+                    audit_log_channel_id = COALESCE(guild_preferences.audit_log_channel_id, EXCLUDED.audit_log_channel_id)",
+            )
+            .bind(i64::from(guild))
+            .bind(rules_channel.map(i64::from))
+            .bind(audit_log_channel.map(i64::from))
+            .execute(connection)
+            .await?;
+            Ok(())
+        })
+        .await
+    }
+
     pub async fn save_preferences(&self, preferences: &GuildPreferences) -> Result<()> {
         self.run("save guild preferences", async |connection| {
             sqlx::query(

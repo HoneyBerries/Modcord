@@ -17,7 +17,7 @@ use tracing::{debug, info, warn};
 
 use crate::app::App;
 use crate::model::GuildPreferences;
-use crate::moderation::timed;
+use crate::moderation::{WRITE_TIMEOUT, timed};
 
 pub const AUDIT_CHANNEL_NAME: &str = "modcord-audit-log";
 
@@ -116,7 +116,7 @@ pub async fn setup_guild(app: &App, ctx: &Context, guild: GuildId) -> Result<Gui
     if preferences.audit_log_channel_id.is_none() {
         preferences.audit_log_channel_id = match audit_channel(&layout) {
             Some(channel) => Some(channel),
-            None => create_audit_channel(app, ctx, guild, &layout).await,
+            None => create_audit_channel(ctx, guild, &layout).await,
         };
         match preferences.audit_log_channel_id {
             Some(channel) => {
@@ -126,9 +126,15 @@ pub async fn setup_guild(app: &App, ctx: &Context, guild: GuildId) -> Result<Gui
         }
     }
 
-    app.save_preferences(&preferences)
-        .await
-        .with_context(|| format!("could not store the settings of server {guild}"))?;
+    // Only the two channels are written. The rest of the row may have been changed by /preferences
+    // while this setup was reading Discord, and writing the whole row would revert that change.
+    app.save_setup_channels(
+        guild,
+        preferences.rules_channel_id,
+        preferences.audit_log_channel_id,
+    )
+    .await
+    .with_context(|| format!("could not store the settings of server {guild}"))?;
     Ok(preferences)
 }
 
@@ -154,11 +160,9 @@ fn audit_channel(layout: &Layout) -> Option<ChannelId> {
         .or_else(|| pick_audit_channel(&layout.text_channels))
 }
 
-/// Where the server's channels come from: the cache when the server is in it, otherwise Discord.
+/// The server's channels and roles, read from Discord. The cache is not used: it does not see changes to
+/// the server itself, such as a new rules channel, until the bot restarts.
 async fn load_layout(app: &App, ctx: &Context, guild: GuildId) -> Result<Layout> {
-    if let Some(layout) = cached_layout(ctx, guild) {
-        return Ok(layout);
-    }
     let limit = app.config.moderation.discord_request_timeout;
     let partial = timed(limit, ctx.http.get_guild(guild))
         .await
@@ -175,25 +179,9 @@ async fn load_layout(app: &App, ctx: &Context, guild: GuildId) -> Result<Layout>
     ))
 }
 
-fn cached_layout(ctx: &Context, guild: GuildId) -> Option<Layout> {
-    let cached = ctx.cache.guild(guild)?;
-    Some(Layout::new(
-        guild,
-        cached.rules_channel_id,
-        cached.safety_alerts_channel_id,
-        cached.channels.values(),
-        cached.roles.values(),
-    ))
-}
-
 /// Creates the audit log channel, hidden from everyone but the bot and the server's administrators.
 /// A failure is logged and leaves the channel unset, as the server can still be set up without one.
-async fn create_audit_channel(
-    app: &App,
-    ctx: &Context,
-    guild: GuildId,
-    layout: &Layout,
-) -> Option<ChannelId> {
+async fn create_audit_channel(ctx: &Context, guild: GuildId, layout: &Layout) -> Option<ChannelId> {
     let bot = ctx.cache.current_user().id;
     let everyone = RoleId::new(guild.get());
     let mut overwrites = vec![
@@ -219,8 +207,7 @@ async fn create_audit_channel(
     let builder = CreateChannel::new(AUDIT_CHANNEL_NAME)
         .kind(ChannelType::Text)
         .permissions(overwrites);
-    let limit = app.config.moderation.discord_request_timeout;
-    match timed(limit, guild.create_channel(ctx, builder)).await {
+    match timed(WRITE_TIMEOUT, guild.create_channel(ctx, builder)).await {
         Ok(channel) => {
             info!(guild = %guild, channel = %channel.id, "created the audit log channel");
             Some(channel.id)

@@ -72,6 +72,30 @@ impl Db {
         .await
     }
 
+    /// Every channel's stored guidelines in the server.
+    pub async fn guild_channel_guidelines(&self, guild: GuildId) -> Result<Vec<ChannelGuidelines>> {
+        self.run("load channel guidelines", async |connection| {
+            let rows = sqlx::query(
+                "SELECT channel_id, guidelines FROM guild_channel_guidelines WHERE guild_id = $1",
+            )
+            .bind(i64::from(guild))
+            .fetch_all(connection)
+            .await?;
+            let mut stored = Vec::with_capacity(rows.len());
+            for row in &rows {
+                if let Some(channel_id) = optional_id::<ChannelId>(row, "channel_id")? {
+                    stored.push(ChannelGuidelines {
+                        guild_id: guild,
+                        channel_id,
+                        text: row.try_get("guidelines")?,
+                    });
+                }
+            }
+            Ok(stored)
+        })
+        .await
+    }
+
     /// Fails with [`Gone`](super::Gone) if the server has no stored data.
     pub async fn save_channel_guidelines(&self, guidelines: &ChannelGuidelines) -> Result<()> {
         self.run("save channel guidelines", async |connection| {

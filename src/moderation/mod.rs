@@ -18,6 +18,11 @@ pub mod discord_error {
     pub const MISSING_PERMISSIONS: isize = 50_013;
 }
 
+/// How long a Discord write may take, counting the time it waits in serenity's rate limiter. Reads keep
+/// the short limit. A raid queues many writes at once, and a write that times out in the queue is recorded
+/// and then never carried out.
+pub(crate) const WRITE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+
 /// Waits for a Discord call for at most `limit`. A call that does not answer in time is an error like
 /// any other, so one hung request cannot hold up a server.
 pub(crate) async fn timed<T>(
@@ -43,6 +48,16 @@ pub(crate) fn error_code(error: &serenity::Error) -> Option<isize> {
 
 pub(crate) fn is_permission_failure(error: &serenity::Error) -> bool {
     error_code(error) == Some(discord_error::MISSING_PERMISSIONS)
+}
+
+/// Whether Discord answered with a 4xx status. That is a refusal, so the request was not applied. A timeout
+/// or a network failure says nothing either way, and is not a refusal.
+pub(crate) fn is_refusal(error: &serenity::Error) -> bool {
+    matches!(
+        error,
+        serenity::Error::Http(HttpError::UnsuccessfulRequest(response))
+            if response.status_code.is_client_error()
+    )
 }
 
 #[cfg(test)]

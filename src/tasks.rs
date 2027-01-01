@@ -4,7 +4,7 @@
 //! Each job runs on its own interval until shutdown. A job is skipped while the database cannot be
 //! reached, and its failures are logged, so a bad run never ends the job.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
@@ -49,7 +49,10 @@ pub fn start(app: &Arc<App>, ctx: &Context) {
         app,
         ctx,
         "channel guidelines",
-        interval(guidelines_every),
+        interval_at(
+            Instant::now() + guidelines_start_delay(rules_every),
+            guidelines_every,
+        ),
         |app, ctx| async move {
             sync_guidelines(&app, &ctx).await;
         },
@@ -72,6 +75,12 @@ pub fn start(app: &Arc<App>, ctx: &Context) {
             purge_expired_data(&app).await;
         },
     );
+}
+
+/// When the channel guidelines sync first runs. Started together, the two syncs would run at the same instant
+/// whenever their periods line up, so the guidelines sync waits half a rules period first.
+fn guidelines_start_delay(rules_every: Duration) -> Duration {
+    rules_every / 2
 }
 
 fn spawn_every<F, Fut>(app: &Arc<App>, ctx: &Context, name: &'static str, ticker: Interval, job: F)
@@ -121,16 +130,18 @@ async fn sync_rules(app: &App, ctx: &Context) {
 
 async fn sync_server_rules(app: &App, ctx: &Context, guild: GuildId) -> anyhow::Result<()> {
     onboarding::ensure_guild(app, ctx, guild).await?;
+    let stored = app.db.guild_rules(guild).await?;
     let Some(channel) = rules_channel(app, ctx, guild).await? else {
         debug!(guild = %guild, "no rules channel is configured");
-        return app
-            .db
-            .save_guild_rules(&GuildRules {
-                guild_id: guild,
-                rules_channel_id: None,
-                rules_text: None,
-            })
-            .await;
+        let none = GuildRules {
+            guild_id: guild,
+            rules_channel_id: None,
+            rules_text: None,
+        };
+        if rules_changed(stored.as_ref(), &none) {
+            app.db.save_guild_rules(&none).await?;
+        }
+        return Ok(());
     };
 
     let limit = app.config.moderation.discord_request_timeout;
@@ -146,13 +157,29 @@ async fn sync_server_rules(app: &App, ctx: &Context, guild: GuildId) -> anyhow::
         debug!(guild = %guild, "the rules channel is empty");
         return Ok(());
     }
-    app.db
-        .save_guild_rules(&GuildRules {
-            guild_id: guild,
-            rules_channel_id: Some(channel),
-            rules_text: Some(text),
-        })
-        .await
+    let fresh = GuildRules {
+        guild_id: guild,
+        rules_channel_id: Some(channel),
+        rules_text: Some(text),
+    };
+    if rules_changed(stored.as_ref(), &fresh) {
+        app.db.save_guild_rules(&fresh).await?;
+    }
+    Ok(())
+}
+
+/// Whether storing `fresh` would change the stored rules. A row that is not stored counts as no rules.
+pub fn rules_changed(stored: Option<&GuildRules>, fresh: &GuildRules) -> bool {
+    let Some(stored) = stored else {
+        return fresh.rules_channel_id.is_some() || fresh.rules_text.is_some();
+    };
+    stored != fresh
+}
+
+/// Whether storing `fresh` would change a channel's stored guidelines. A missing row counts as no text.
+pub fn guidelines_changed(stored: Option<&ChannelGuidelines>, fresh: &ChannelGuidelines) -> bool {
+    let stored_text = stored.and_then(|stored| stored.text.as_deref());
+    stored_text != fresh.text.as_deref()
 }
 
 /// The stored rules channel, then the one in the rules already stored, then the one found by setting the
@@ -222,6 +249,13 @@ async fn sync_server_guidelines(app: &App, ctx: &Context, guild: GuildId) -> any
             .map(|channel| (channel.id, channel.topic.clone()))
             .collect()
     };
+    let stored: HashMap<ChannelId, ChannelGuidelines> = app
+        .db
+        .guild_channel_guidelines(guild)
+        .await?
+        .into_iter()
+        .map(|guidelines| (guidelines.channel_id, guidelines))
+        .collect();
     for (channel, topic) in topics {
         let text = topic.filter(|topic| !topic.trim().is_empty());
         let guidelines = ChannelGuidelines {
@@ -229,6 +263,9 @@ async fn sync_server_guidelines(app: &App, ctx: &Context, guild: GuildId) -> any
             channel_id: channel,
             text,
         };
+        if !guidelines_changed(stored.get(&channel), &guidelines) {
+            continue;
+        }
         if let Err(error) = app.db.save_channel_guidelines(&guidelines).await {
             warn!(guild = %guild, channel = %channel, "could not store the channel guidelines: {error:#}");
         }
@@ -341,6 +378,82 @@ mod tests {
             unban_outcome(Err(Some(UNKNOWN_BAN))),
             UnbanOutcome::AlreadyLifted
         );
+    }
+
+    #[test]
+    fn rules_are_written_only_when_they_differ_from_what_is_stored() {
+        let guild = GuildId::new(1);
+        let stored = GuildRules {
+            guild_id: guild,
+            rules_channel_id: Some(ChannelId::new(2)),
+            rules_text: Some("be kind".into()),
+        };
+        assert!(!rules_changed(Some(&stored), &stored.clone()));
+        let edited = GuildRules {
+            rules_text: Some("be kinder".into()),
+            ..stored.clone()
+        };
+        assert!(rules_changed(Some(&stored), &edited));
+        let moved = GuildRules {
+            rules_channel_id: Some(ChannelId::new(3)),
+            ..stored.clone()
+        };
+        assert!(rules_changed(Some(&stored), &moved));
+    }
+
+    #[test]
+    fn nothing_is_stored_for_a_server_with_no_rules() {
+        let guild = GuildId::new(1);
+        let none = GuildRules {
+            guild_id: guild,
+            rules_channel_id: None,
+            rules_text: None,
+        };
+        assert!(!rules_changed(None, &none));
+        assert!(rules_changed(
+            None,
+            &GuildRules {
+                rules_text: Some("be kind".into()),
+                ..none.clone()
+            }
+        ));
+    }
+
+    #[test]
+    fn guidelines_are_written_only_when_the_topic_differs() {
+        let guild = GuildId::new(1);
+        let channel = ChannelId::new(5);
+        let stored = ChannelGuidelines {
+            guild_id: guild,
+            channel_id: channel,
+            text: Some("memes only".into()),
+        };
+        assert!(!guidelines_changed(Some(&stored), &stored.clone()));
+        assert!(guidelines_changed(
+            Some(&stored),
+            &ChannelGuidelines {
+                text: None,
+                ..stored.clone()
+            }
+        ));
+        let unset = ChannelGuidelines {
+            text: None,
+            ..stored.clone()
+        };
+        assert!(!guidelines_changed(None, &unset));
+        assert!(guidelines_changed(None, &stored));
+    }
+
+    #[test]
+    fn the_guidelines_sync_never_starts_on_the_same_instant_as_the_rules_sync() {
+        let rules = Duration::from_secs(60);
+        let guidelines = Duration::from_secs(300);
+        let offset = guidelines_start_delay(rules);
+        let rules_runs: Vec<Duration> = (0..100).map(|n| rules * n).collect();
+        let guidelines_runs: Vec<Duration> = (0..20).map(|n| offset + guidelines * n).collect();
+        for run in &guidelines_runs {
+            assert!(!rules_runs.contains(run), "both run at {run:?}");
+        }
     }
 
     #[test]

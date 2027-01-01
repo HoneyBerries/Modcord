@@ -414,7 +414,7 @@ async fn send_appeal(app: &App, ctx: &DiscordContext, modal: &ModalInteraction) 
         .ok_or_else(|| anyhow!("appeal {appeal_id} was stored but cannot be read back"))?;
     let face = modal.user.face();
     post_audit(app, ctx, appeal.guild_id, appeal_for_admins(&appeal, &face)).await;
-    dm(app, ctx, user, appeal_for_appellant(&appeal, &face)).await;
+    dm(ctx, user, appeal_for_appellant(&appeal, &face)).await;
     Ok(format!(
         "Your appeal has been submitted. Appeal ID: `{appeal_id}`"
     ))
@@ -481,7 +481,7 @@ async fn resolve(app: &App, ctx: &DiscordContext, button: &ComponentInteraction)
         &moderator.face(),
         Utc::now(),
     );
-    dm(app, ctx, appeal.user_id, decision).await;
+    dm(ctx, appeal.user_id, decision).await;
 
     let resolved = appeal_resolved(&appeal, verdict, moderator.id);
     button

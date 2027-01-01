@@ -147,23 +147,13 @@ struct MemberInfo {
     roles: Vec<RoleId>,
 }
 
+/// The server's name, owner and roles, read from Discord. The cache is not used for these: serenity does
+/// not apply guild updates to it, so an ownership transfer or a rename would go unseen until a restart.
 async fn server_info(ctx: &Context, limit: Duration, guild: GuildId) -> Result<ServerInfo> {
-    if let Some(server) = cached_server(ctx, guild) {
-        return Ok(server);
-    }
     let partial = timed(limit, ctx.http.get_guild(guild))
         .await
         .with_context(|| format!("could not load server {guild}"))?;
     Ok(server_from_partial(&partial))
-}
-
-fn cached_server(ctx: &Context, guild: GuildId) -> Option<ServerInfo> {
-    let cached = ctx.cache.guild(guild)?;
-    Some(ServerInfo {
-        name: cached.name.clone(),
-        owner_id: cached.owner_id,
-        roles: cached.roles.values().map(role_info).collect(),
-    })
 }
 
 fn server_from_partial(partial: &PartialGuild) -> ServerInfo {

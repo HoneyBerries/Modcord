@@ -224,6 +224,15 @@ pub struct Exemptions {
 }
 
 impl Exemptions {
+    /// Whether this exclusion is one of the stored ones.
+    pub fn lists(&self, target: Exempt) -> bool {
+        match target {
+            Exempt::User(user) => self.users.contains(&user),
+            Exempt::Role(role) => self.roles.contains(&role),
+            Exempt::Channel(channel) => self.channels.contains(&channel),
+        }
+    }
+
     /// Whether a message by `user`, who holds `roles`, in `channel` must be ignored.
     pub fn covers(&self, user: UserId, channel: ChannelId, roles: &[RoleId]) -> bool {
         self.users.contains(&user)

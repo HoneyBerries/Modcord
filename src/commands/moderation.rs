@@ -294,7 +294,7 @@ async fn rollback_action(
                 &reason,
                 Utc::now(),
             );
-            execute::dm(&app, serenity, action.user_id, notice.clone()).await;
+            execute::dm(serenity, action.user_id, notice.clone()).await;
             execute::post_audit(&app, serenity, guild, notice).await;
         }
         None => {
