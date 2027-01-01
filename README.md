@@ -219,8 +219,9 @@ Without it OpenRC gives up after about 5 s. With start-stop-daemon the stop then
 failure while the bot still runs, so a manual restart is unsafe. The deploy sends TERM itself
 and waits, then KILLs.
 
-`.github/workflows/docker.yml` builds the Docker image. It also runs on every push, but only
-builds there.
+`.github/workflows/docker.yml` builds the Docker image. `release.yml` calls it to publish the image
+of a new version. Otherwise it only builds, without publishing: for a pull request that changes
+`Dockerfile`, `.dockerignore`, `build.rs` or the workflow itself, and for manual runs.
 
 ## Rolling back to the Java release
 

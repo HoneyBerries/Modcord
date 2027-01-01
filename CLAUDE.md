@@ -160,7 +160,8 @@ Each job skips its run with a warning if the database does not answer a ping.
 - The release workflow cannot redeploy a Java version (3.x): those releases have only the Java jar. Roll back to
   Java by hand (see README, "Rolling back to the Java release").
 - `.github/workflows/docker.yml`: builds the multi-architecture image; it publishes only when `release.yml`
-  calls it with `publish: true`.
+  calls it with `publish: true`. It does not run on pushes, because the build is slow: otherwise only on pull
+  requests that change `Dockerfile`, `.dockerignore`, `build.rs` or the workflow, and on manual runs.
 
 Bump `version` in `Cargo.toml` to ship. Pushes without a bump publish and deploy nothing.
 
