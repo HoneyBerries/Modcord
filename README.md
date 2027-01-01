@@ -13,8 +13,8 @@ bot can adopt an existing Java installation. See [Rolling back to the Java relea
 
 - A Discord application with a bot user. Turn on the privileged **Server Members** and
   **Message Content** intents in the Developer Portal.
-- An API key and endpoint for an OpenAI-compatible Responses API (the default is set in
-  `config/app_config.yml`).
+- An API key, endpoint and model name for an OpenAI-compatible Responses API. The endpoint and
+  model have no default; set them in `config/app_config.yml`.
 - PostgreSQL 18 (the Docker Compose file runs one for you).
 - For the Docker route: Docker with Compose. For the Cargo route: the Rust toolchain
   (install it with [rustup](https://rustup.rs)).
@@ -118,8 +118,9 @@ Cargo is Rust's build tool. These are the commands this project uses:
 `Cargo.lock`. CI always does this. Do not run `cargo update` unless you mean to change the
 dependencies.
 
-The live model test is off by default. It sends a real request to the model configured in
-`config/app_config.yml` and costs money:
+The live model test is off by default. It sends a real request and costs money. It uses the bundled
+settings, not your `config/app_config.yml`, and calls W&B Inference unless you set
+`MODCORD_LIVE_LLM_BASE_URL` and `MODCORD_LIVE_LLM_MODEL`:
 
 ```bash
 MODCORD_LIVE_LLM=1 OPENAI_API_KEY=... cargo test --test live_llm -- --include-ignored --nocapture
