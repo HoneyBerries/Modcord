@@ -118,6 +118,9 @@ fn on_event<'a>(
                     tasks::start(&data.app, framework.serenity_context);
                 }
             }
+            FullEvent::InteractionCreate { interaction } => {
+                commands::interaction(&data.app, framework.serenity_context, interaction).await;
+            }
             _ => events::handle(&data.app, framework.serenity_context, event).await,
         }
         Ok(())
