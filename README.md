@@ -179,20 +179,21 @@ The version is the `version` field in `Cargo.toml`.
 - The macOS and Windows binaries are not code-signed, so both systems warn before running a
   downloaded one. Run a binary from the folder that holds `.env`.
 - Each release is deployed to the production VM. The deploy uploads the binary for the VM's
-  architecture and a deploy script (`deploy.sh`) to `~/Modcord`, then runs the script there. The
-  script stops the old bot, starts the `modcord` service and waits up to 90 s for `logs/ready`.
-  The bot creates that file once it has connected and registered its commands. The deploy fails at
-  once if the bot process exits before then, and checks that the bot process (not only the launcher)
+  architecture, the deploy script (`deploy/deploy.sh`) and the launcher (`deploy/run.sh`) to
+  `~/Modcord`, then runs the script there. The script stops the old bot, starts the `modcord`
+  service and waits up to 90 s for `logs/ready`. The bot creates that file once it has connected
+  and registered its commands. The deploy also checks that the bot process (not only the launcher)
   is still alive a few seconds after the file appears.
-- The script does everything that can fail (copies, and writing the new launcher) while the old
-  bot still runs. Once the bot is stopped it only renames files, so a full disk cannot leave the
-  bot down. If the script is interrupted while the bot is stopped, it starts the service again.
-- Modcord's processes are found by name and by their working directory under `~/Modcord`. Other
-  processes on the VM, such as a `run.sh` elsewhere, are left alone. If the old bot does not exit
-  within 90 s it is killed. If it still runs, nothing is replaced.
+- The script does everything that can fail (copies of the current version) while the old bot
+  still runs. Once the bot is stopped it only renames files, so a full disk cannot leave the bot
+  down. If the script is interrupted while the bot is stopped, it starts the service again.
+- The bot is found by its command (`./modcord`) and its working directory (`~/Modcord`). If the old
+  bot is stuck it is killed after about 30 s by OpenRC, or after 90 s by the script if that fails. If it still runs, nothing is replaced.
 - If the health check fails, the deploy rolls back automatically: it stops the new bot, moves the
   previous launcher (`run.sh.previous`) and binary (`modcord.previous`) back into place, starts
-  them, waits 30 s and exits with an error. The log says whether the rollback worked.
+  them and waits for `logs/ready` as for a new version. The rollback only returns to the previous
+  Rust version; a deploy with no previous version leaves the bot stopped. The log says whether the
+  rollback worked.
 - The service's `run.sh` restarts the bot if it exits with an error, waiting 10 s and then
   doubling the wait up to 600 s. The wait starts again after a run of more than 10 minutes. If the
   bot exits with status 0 (after `/shutdown`), `run.sh` exits too.
@@ -215,8 +216,8 @@ echo 'retry="TERM/30/KILL/5"' | sudo tee -a /etc/conf.d/modcord
 ```
 
 Without it OpenRC gives up after about 5 s. With start-stop-daemon the stop then reports a
-failure while the bot still runs, so a manual restart is unsafe and the deploy starts the old
-service again instead of replacing the bot.
+failure while the bot still runs, so a manual restart is unsafe. The deploy sends TERM itself
+and waits, then KILLs.
 
 `.github/workflows/docker.yml` builds the Docker image. It also runs on every push, but only
 builds there.
@@ -228,21 +229,25 @@ Liquibase changelog v23, which is the schema the Rust bot uses. The Rust bot add
 changes, so the Java bot still works against the same database.
 
 Rolling back to Java is a manual step. The release workflow cannot redeploy a Java version
-(3.x). Its automatic rollback returns to whatever ran before the deploy: the Java bot on the first
-Rust deploy, and the previous Rust version after that.
+(3.x), and its automatic rollback only returns to the previous Rust version.
 
-**On the VM.** The first Rust deploy keeps the Java launcher as `~/Modcord/run.sh.java`, and the
-Java jar is left at `~/Modcord/Modcord.jar`. To go back, use the steps in
-[Restarting the service by hand](#restarting-the-service-by-hand) and put the Java launcher in
-place of `run.sh`:
+**On the VM.** The server no longer has Java or the jar. Install Java, download the jar from the
+[v3.12.5 release](https://github.com/HoneyBerries/Modcord/releases/tag/v3.12.5), stop the bot with the
+steps in [Restarting the service by hand](#restarting-the-service-by-hand), and replace `run.sh`:
 
 ```bash
 ssh ModcordVPS
 cd ~/Modcord
+sudo apk add openjdk25-jre-headless
+wget -O Modcord.jar https://github.com/HoneyBerries/Modcord/releases/download/v3.12.5/Modcord-3.12.5-all.jar
 sudo rc-service modcord stop
 # wait for the exit, then:
 sudo rc-service modcord zap
-cp run.sh.java run.sh
+cat > run.sh <<'EOF'
+#!/bin/sh
+cd /home/modcorduser/Modcord
+exec java -Xmx512m -XX:+UseG1GC -XX:+ExitOnOutOfMemoryError -DLOG_LEVEL=INFO -jar Modcord.jar
+EOF
 sudo rc-service modcord start
 ```
 
@@ -300,6 +305,7 @@ volumes.
 - `src/discord/`: the gateway connection, events, embeds, onboarding and permissions
 - `src/commands/`: slash commands and buttons, menus and modals
 - `src/tasks.rs`: rules and guidelines refresh, unbans, and data retention
+- `deploy/`: the VM deploy script and the bot's launcher
 - `migrations/`: the schema, as sqlx migrations generated from the Liquibase changelogs
 - `resources/`: the default config and system prompt, compiled into the binary
 
