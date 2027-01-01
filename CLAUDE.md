@@ -1,6 +1,6 @@
 # CLAUDE.md
 
-This file gives guidance to Claude Code (claude.ai/code) when working with code in this repository.
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
 
 ## Commands
 
@@ -9,6 +9,9 @@ cargo run                                  # run the bot from the project direct
 cargo run -- --runtest                     # start, wait for Ready, shut down cleanly; exit 0 on success
 cargo build --release --locked             # optimised binary in target/release/modcord
 cargo test                                 # unit tests: offline, no Docker
+cargo test --locked <name_substring>       # tests whose path contains the substring
+cargo test --locked --test e2e -- --include-ignored          # one test file (e2e, db); needs Docker
+cargo test --locked --test db <name> -- --include-ignored    # one Docker-backed test
 cargo test --locked -- --include-ignored   # also the Docker-backed database tests (CI's checks job)
 cargo test --test live_llm -- --include-ignored --nocapture   # real model; needs MODCORD_LIVE_LLM=1 and OPENAI_API_KEY
 cargo fmt                                  # format; CI runs `cargo fmt --check`
@@ -101,6 +104,10 @@ runs the rest. It never changes Liquibase's own tables. It works only on a datab
 complete prefix of the migration list; anything else stops startup with nothing changed. It is the reason a
 Java rollback still works: the schema is at v23 and Rust adds no schema changes after it.
 
+The migrator ignores versions it does not know, so the previous binary starts on a newer schema (a failed
+deploy rolls back to it). Keep each new migration compatible with the previous release. A migration after v23
+also has to stay compatible with the Java bot, or rolling back to Java stops working.
+
 ### Background jobs (`src/tasks.rs`)
 
 - Server rules from the rules channel, every `cache.rules_cache_refresh` seconds.
@@ -117,6 +124,8 @@ Each job skips its run with a warning if the database does not answer a ping.
 - `src/config.rs`: typed configuration, secrets, first-start files
 - `src/logging.rs`: console and `logs/latest.log` (rotated daily, compressed)
 - `src/model.rs`: domain types (actions, appeals, preferences, exemptions)
+- `src/app.rs`: `App`, the shared state, and the per-server settings cache. Settings writes go through `App`
+  (which calls `forget_guild`), not straight to `Db`, or stale values are served.
 - `src/db/`: PostgreSQL access, migrations, the Liquibase takeover
 - `src/ai/`: the model call (`inference`), the batch sent to it (`input`), the JSON schema (`schema`),
   reply parsing (`parser`), the system prompt (`prompt`), and checks on the reply (`validate`)
@@ -142,15 +151,18 @@ Each job skips its run with a warning if the database does not answer a ping.
 - Unit tests: inline, run by `cargo test`.
 - `tests/db.rs`: the database layer against a PostgreSQL container (`testcontainers`). Marked
   `#[ignore = "needs Docker"]`, so they run with `--include-ignored`.
+- `tests/e2e.rs`: the real `client::run` against a fake Discord REST API, gateway and model
+  (`tests/support/`) and a real PostgreSQL container. Asserts on REST calls and stored rows. Needs Docker.
 - `tests/live_llm.rs`: asks the real model with the bundled settings and system prompt. It skips unless
-  `MODCORD_LIVE_LLM=1` and `OPENAI_API_KEY` are set.
+  `MODCORD_LIVE_LLM=1` and `OPENAI_API_KEY` are set. It ignores `config/app_config.yml`: the endpoint defaults
+  to W&B Inference, so override with `MODCORD_LIVE_LLM_BASE_URL` and `MODCORD_LIVE_LLM_MODEL` for another key.
 - `tests/fixtures/liquibase_v21.sql`: a real dump of a Liquibase-migrated database at v21, used to test the takeover.
 
 ## CI and releases
 
 - `.github/workflows/rust.yml`: `checks` (fmt, clippy, tests with `--include-ignored`) on every push and pull
   request; `live-llm` and `discord-smoke` on pushes and manual runs only. `workflow_call` with
-  `checks_only` lets `release.yml` run just the checks.
+  `checks_only` lets `release.yml` run just the checks. `other-systems` also runs the unit tests on macOS and Windows on pushes, pull requests and manual runs.
 - `.github/workflows/release.yml`: runs on pushes to `main`. The version is `version` in `Cargo.toml`. A new
   version gets a release with the static musl Linux binaries and their checksums, then a Docker image and a deploy
   to the VM. The macOS and Windows binaries are built after the release and uploaded to it, so they cannot block the
@@ -187,7 +199,7 @@ Bump `version` in `Cargo.toml` to ship. Pushes without a bump publish and deploy
 - On failure the script stops the new bot, moves the `.previous` files back, starts the previous version and exits 1.
   With no previous version it leaves the bot stopped. Rolling back to Java is manual (see README).
 - `deploy/deploy.sh` was tested in Alpine 3.20 to 3.24 containers with real OpenRC and a fake bot, which are not in
-  the repository. It has not yet run on the VM.
+  the repository.
 - `deploy/run.sh` is a POSIX sh launcher: it runs `./modcord`, forwards TERM and INT, and restarts the bot
   after an error exit (10 s, doubling to 600 s; back to 10 s after a run over 10 minutes). If the bot exits with
   status 0 (`/shutdown`), the launcher exits too.
