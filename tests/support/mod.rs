@@ -440,6 +440,21 @@ async fn mount_discord(server: &MockServer, gateway_url: &str) {
         })))
         .mount(server)
         .await;
+    // Server details are read over HTTP, not from the gateway cache.
+    let guild = standard_guild();
+    for (route, body) in [
+        (format!("guilds/{}", discord::GUILD), guild.clone()),
+        (
+            format!("guilds/{}/channels", discord::GUILD),
+            guild["channels"].clone(),
+        ),
+    ] {
+        Mock::given(method("GET"))
+            .and(path(base(&route)))
+            .respond_with(ResponseTemplate::new(200).set_body_json(body))
+            .mount(server)
+            .await;
+    }
     Mock::given(method("PUT"))
         .and(path(format!(
             "/api/v10/applications/{APPLICATION}/commands"
