@@ -1,42 +1,12 @@
-.gradle
-build/
-!gradle/wrapper/gradle-wrapper.jar
-!**/src/main/**/build/
-!**/src/test/**/build/
-.kotlin
+### Rust ###
+/target
 
-### IntelliJ IDEA ###
+### IDE ###
 .idea/
-*.iws
-*.iml
-*.ipr
-out/
-!**/src/main/**/out/
-!**/src/test/**/out/
-
-### Eclipse ###
-.apt_generated
-.classpath
-.factorypath
-.project
-.settings
-.springBeans
-.sts4-cache
-bin/
-!**/src/main/**/bin/
-!**/src/test/**/bin/
-
-### NetBeans ###
-/nbproject/private/
-/nbbuild/
-/dist/
-/nbdist/
-/.nb-gradle/
-
-### VS Code ###
 .vscode/
+*.iml
 
-### Mac OS ###
+### OS ###
 .DS_Store
 
 ### Environment Variables ###
@@ -48,18 +18,11 @@ bin/
 ### Configuration Files ###
 /config/
 
-
 ### Log Files ###
 /logs
 *.log
-
-# Other files to ignore
-/Modcord-old-python-version
 
 # AI Stuff
 .codex/
 .claude/
 .gemini/
-
-### Rust ###
-/target
