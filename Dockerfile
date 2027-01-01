@@ -49,8 +49,8 @@ RUN mkdir -p /modcord/config /modcord/logs && chown -R modcord:modcord /modcord
 
 USER modcord
 
-# Mount a volume at /modcord/config: missing app_config.yml, system_prompt.md and .env.example are
-# written from the defaults compiled into the binary on first start.
+# Mount a volume at /modcord/config: missing files (app_config.yml, the .md
+# texts and .env.example) are written from the defaults compiled into the binary on first start.
 VOLUME ["/modcord/config"]
 
 # Secrets (DISCORD_BOT_TOKEN, OPENAI_API_KEY, POSTGRES_DB_PASSWORD) are NOT baked in;

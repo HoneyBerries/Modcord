@@ -32,8 +32,9 @@ POSTGRES_DB_PASSWORD=<database password>
 Optional: `DB_URL`, `DB_USERNAME` (override the database settings), `LOG_LEVEL` (ERROR, WARN, INFO
 default, DEBUG, TRACE) and `RUST_LOG` (a full tracing filter, which replaces `LOG_LEVEL`).
 
-On first start the bot writes `config/app_config.yml`, `config/system_prompt.md` and `.env.example`
-from the copies compiled into the binary (`resources/` and `.env.example`), if they are missing.
+On first start the bot writes `config/app_config.yml`, `config/system_prompt.md`,
+`config/server_rules.md`, `config/channel_guidelines.md` and `.env.example` from the copies compiled into the binary (`resources/` and `.env.example`), if they are missing.
+The bundled `app_config.yml` leaves the database address, username, model endpoint and model name blank.
 Existing files are never overwritten, so when a setting is added, change both `resources/app_config.yml`
 and the copy a running install already has. `config/` and `logs/` are git-ignored.
 

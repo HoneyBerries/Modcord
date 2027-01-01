@@ -1,4 +1,6 @@
-//! Asks the configured model about a small batch, with the bundled settings and system prompt.
+//! Asks a real model about a small batch, with the bundled settings and system prompt. The endpoint and
+//! model have no bundled value; `MODCORD_LIVE_LLM_BASE_URL` and `MODCORD_LIVE_LLM_MODEL` override the
+//! ones named here.
 //!
 //! It costs money and needs a key, so it only runs when asked to:
 //! `MODCORD_LIVE_LLM=1 OPENAI_API_KEY=... cargo test --test live_llm -- --ignored --nocapture`
@@ -80,11 +82,40 @@ async fn the_configured_model_follows_the_test_action_overrides() -> Result<()> 
     Ok(())
 }
 
-/// The settings a fresh install starts with, whatever this checkout or environment overrides.
+/// The settings a fresh install starts with, plus the ones it has to fill in.
 fn bundled_config() -> Result<Config> {
     let base =
         Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("live_llm-{}", std::process::id()));
     config::create_missing_files(&base)?;
+    let setting = |name: &str, default: &str| {
+        std::env::var(name)
+            .ok()
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| default.to_owned())
+    };
+    let endpoint = setting(
+        "MODCORD_LIVE_LLM_BASE_URL",
+        "https://api.inference.wandb.ai/v1",
+    );
+    let model = setting("MODCORD_LIVE_LLM_MODEL", "deepseek-ai/DeepSeek-V4.1-Flash");
+    let path = base.join(config::CONFIG_FILE);
+    let mut yaml = fs::read_to_string(&path)?;
+    // The database is never contacted, but the settings do not load without one.
+    for (key, value) in [
+        ("url", "postgresql://localhost/unused"),
+        ("username", "unused"),
+        ("base_url", endpoint.as_str()),
+        ("model_name", model.as_str()),
+        ("reasoning_effort", "high"),
+    ] {
+        let blank = format!("  {key}: \"\"\n");
+        assert!(
+            yaml.contains(&blank),
+            "{key} is not blank in the bundled file"
+        );
+        yaml = yaml.replace(&blank, &format!("  {key}: \"{value}\"\n"));
+    }
+    fs::write(&path, yaml)?;
     let config = Config::load(&base, &Env::new(HashMap::new(), HashMap::new()))?;
     fs::remove_dir_all(&base)?;
     Ok(config)

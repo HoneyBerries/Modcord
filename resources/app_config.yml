@@ -1,3 +1,7 @@
+# ModCord settings. Before the first start, fill in the four values marked REQUIRED.
+# Secrets go in .env, not here. The default server rules, channel guidelines and system prompt
+# are in server_rules.md, channel_guidelines.md and system_prompt.md next to this file.
+
 # 0. DATABASE SETTINGS
 # ========================================
 database:
@@ -6,10 +10,12 @@ database:
   # Parameters such as sslmode are honoured; JDBC-only ones (connectTimeout, socketTimeout,
   # tcpKeepAlive) are ignored because the bot applies its own connect and query timeouts.
   # The DB_URL environment variable overrides this.
-  url: "postgresql://modcord-test-db.postgres.database.azure.com:5432/postgres"
+  # REQUIRED, unless DB_URL is set. Example: "postgresql://localhost:5432/postgres"
+  url: ""
 
   # PostgreSQL database username. The DB_USERNAME environment variable overrides this.
-  username: "ModcordDBAdmin"
+  # REQUIRED, unless DB_USERNAME is set. Example: "modcord"
+  username: ""
 
   # Database password: DO NOT put it here. Set POSTGRES_DB_PASSWORD in .env or the environment.
 
@@ -66,10 +72,12 @@ retention:
 
 ai_settings:
   # OpenAI-compatible API endpoint (vLLM, LM Studio, Ollama, etc.)
-  base_url: "https://api.inference.wandb.ai/v1"
+  # REQUIRED. Example: "https://api.openai.com/v1"
+  base_url: ""
 
   # Model name/identifier to use for inference
-  model_name: "deepseek-ai/DeepSeek-V4.1-Flash"
+  # REQUIRED: a model ID your endpoint serves.
+  model_name: ""
 
   # Timeout for the AI inference request (seconds)
   api_request_timeout: 300 # 5 minutes
@@ -77,19 +85,5 @@ ai_settings:
   # Reasoning effort sent as `reasoning.effort` on each Responses API request. Supported values depend on the
   # provider/model; W&B Inference accepts none, minimal, low, medium, high, xhigh, max.
   # Leave blank to omit the field and use the model's default.
-  reasoning_effort: "high"
+  reasoning_effort: ""
 
-
-# Default server rules for all servers. Used if no server-specific rules are defined.
-generic_server_rules: |
-  (This server has not set custom rules. These are sensible defaults; apply them with a light touch.)
-  
-  1. Be respectful to other users and the server.
-  2. No spamming.
-  3. No hate speech or discrimination.
-  4. Keep content safe for all ages unless explicitly allowed in the channel guidelines.
-  5. Follow Discord's Terms of Service.
-
-
-# Default channel guidelines for all channels. Used if no channel-specific guidelines are defined.
-generic_channel_guidelines: "No specific guidelines."
