@@ -1,209 +1,313 @@
 # Modcord
 
-[![GitHub Repo](https://img.shields.io/badge/repo-HoneyBerries%2FModcord-181717?logo=github)](https://github.com/HoneyBerries/Modcord)
-[![Latest Release](https://img.shields.io/github/v/release/HoneyBerries/Modcord?sort=semver)](https://github.com/HoneyBerries/Modcord/releases/latest)
-[![Java 25+](https://img.shields.io/badge/java-25%2B-orange?logo=openjdk&logoColor=white)](https://openjdk.org/)
-[![License: GPL v3](https://img.shields.io/badge/license-GPLv3-blue.svg)](LICENSE)
+Modcord is an AI moderation bot for Discord, written in Rust. It reads new messages in batches,
+asks an OpenAI-compatible model what to do about them, and carries out the answer: it can warn
+a user, delete messages, time a user out, kick or ban. Every action is logged, posted to an
+audit channel and sent to the user by DM, and users can appeal it. Moderators can undo actions
+with `/rollback`.
 
-An AI-powered Discord moderation bot. Instead of matching keywords, Modcord sends recent conversation history and your server's rules to an LLM and acts on the result, so it can tell "that's fire" in #gaming from an actual threat.
+Modcord was rewritten from Java in version 4.0.0. The database schema did not change, so the
+bot can adopt an existing Java installation. See [Rolling back to the Java release](#rolling-back-to-the-java-release).
 
-- ✅ Context-aware: reads recent channel history (50 messages by default)
-- ✅ Per-server rules and per-channel guidelines
-- ✅ Every action is logged with its reasoning
-- ✅ Self-hostable, works with any OpenAI-compatible API (OpenAI, Ollama, etc.)
-- ✅ Free software under the GPL-3.0
+## What you need
 
-## Contents
+- A Discord application with a bot user. Turn on the privileged **Server Members** and
+  **Message Content** intents in the Developer Portal.
+- An API key and endpoint for an OpenAI-compatible Responses API (the default is set in
+  `config/app_config.yml`).
+- PostgreSQL 18 (the Docker Compose file runs one for you).
+- For the Docker route: Docker with Compose. For the Cargo route: the Rust toolchain
+  (install it with [rustup](https://rustup.rs)).
 
-- [How it works](#how-it-works)
-- [Quick start](#quick-start)
-- [Running with Docker](#running-with-docker)
-- [Commands](#commands)
-- [Configuration](#configuration)
-- [Testing](#testing)
-- [Data handling and privacy](#data-handling-and-privacy)
-- [Contributing](#contributing)
-- [License](#license)
-- [Support](#support)
+Never commit secrets. Keep them in `.env`, which is ignored by git.
 
-## How it works
+## Configuration
 
-1. A message arrives and is queued per guild for a short delay (30s by default) so nearby messages are batched.
-2. The bot fetches recent history from the channel and loads the guild's rules and channel guidelines from the database.
-3. The batch and rules are sent to the configured LLM, which returns structured JSON.
-4. The response is parsed into actions (warn, delete, timeout, kick, ban). Each is recorded in the database for auditing and appeals.
-5. For each action the user is sent a DM, flagged messages are deleted, the action is applied, and a summary is posted to the audit log channel.
+On first start the bot writes these files into `config/` (next to where it runs) if they are
+missing. Existing files are never overwritten:
 
-If nothing is wrong, the message is left alone. Messages from bots, webhooks and excluded users, roles or channels are never queued. The last AI call's success/failure time is shown in `/status health`.
+- `config/app_config.yml`: database address, moderation timing, retention, and the model
+  endpoint and name. Every key is commented in the file.
+- `config/system_prompt.md`: the instructions given to the model. It must keep the
+  `<|ALLOWED_ACTIONS_INJECT|>` and `<|SERVER_RULES_INJECT|>` placeholders.
+- `.env.example`: a template for `.env`.
 
-## Quick start
+Secrets and overrides come from `.env` or from the environment. A variable already set in the
+environment wins over `.env`, and a blank value counts as unset.
 
-You need Java 25+, PostgreSQL (CI and `docker-compose.yml` use 18), a [Discord bot token](https://discord.com/developers/applications), and an OpenAI API key or an Ollama instance.
+| Variable | Required | Purpose |
+| --- | --- | --- |
+| `DISCORD_BOT_TOKEN` | yes | The bot's token |
+| `OPENAI_API_KEY` | yes | The model provider's key |
+| `POSTGRES_DB_PASSWORD` | yes | The database password |
+| `DB_URL` | no | Overrides `database.url` in the config file |
+| `DB_USERNAME` | no | Overrides `database.username` in the config file |
+| `LOG_LEVEL` | no | `ERROR`, `WARN`, `INFO` (default), `DEBUG` or `TRACE`, for the bot's own messages. `DEBUG` can include message content |
+| `RUST_LOG` | no | A full `tracing` filter; when set it replaces `LOG_LEVEL` |
 
-```bash
-git clone https://github.com/HoneyBerries/Modcord.git
-cd Modcord
-cp .env.example .env
-```
+The database URL may be written as `postgresql://...` or with the `jdbc:` prefix the Java
+bot used. The JDBC-only options in that form are ignored.
 
-Fill in `.env`:
+Logs go to the console and to `logs/latest.log`. The file is rotated daily and older files are
+kept compressed.
 
-```env
-DISCORD_BOT_TOKEN=your_discord_bot_token
-OPENAI_API_KEY=your_openai_api_key
-POSTGRES_DB_PASSWORD=your_database_password
-```
+## Running it with Docker Compose
 
-`config/` is git-ignored. On first start the bot creates `config/app_config.yml` and `config/system_prompt.md` from the defaults bundled in the JAR (the tracked copies are in `src/main/resources/`). Review them before going live, in particular:
-
-- `database.url` and `database.username`: the bundled default points at the maintainer's Azure Postgres, so change it to your own database.
-- `ai_settings.base_url` and `ai_settings.model_name`: the LLM endpoint and model.
-- `OPENAI_API_KEY` is always required, even for endpoints that ignore it (for Ollama, set any placeholder value). The endpoint itself is set in `ai_settings.base_url`, not in `.env`.
-
-Then:
+This starts the bot and a PostgreSQL 18 database. The database keeps its data in the `pgdata`
+volume, so an existing install keeps its data.
 
 ```bash
-./gradlew run        # run the bot (DEBUG logging)
-./gradlew assemble   # build build/libs/modcord-all.jar
-./gradlew runTest    # boot the whole bot against a throwaway Postgres (needs Docker), shut down after 5s
-```
-
-Database migrations (Liquibase) run automatically on startup.
-
-## Running with Docker
-
-The repo ships a multi-stage `Dockerfile` (Alpine, Java 25, non-root) and a `docker-compose.yml` that runs the bot with a local PostgreSQL.
-
-```bash
-cp .env.example .env   # fill in DISCORD_BOT_TOKEN, OPENAI_API_KEY, POSTGRES_DB_PASSWORD
+cp .env.example .env        # then fill in the three required values
 docker compose up -d --build
 docker compose logs -f modcord
 ```
 
-- **Secrets** are passed to the container as environment variables from your `.env` (`env_file`). The file is never copied into the image.
-- **Config** lives in the `modcord_config` volume (mounted at `/modcord/config`). On first start the default `app_config.yml` and `system_prompt.md` are copied into it; after that the volume's copy is used. Logs live in `modcord_logs`.
-- **Database:** Compose overrides the database URL with `-Ddb.url` / `-Ddb.username` (via `JAVA_OPTS`) so the bot talks to the bundled Postgres. Migrations run automatically on startup.
-- **JVM flags** default to the `JAVA_OPTS` set in the `Dockerfile` (512 MB heap, G1GC); override them with the `JAVA_OPTS` environment variable.
-
-Edit config by copying it out and back in, then restart:
+The bot's settings live in the `modcord_config` volume (`/modcord/config` in the container).
+Copy a changed file in with `docker compose cp`, for example:
 
 ```bash
-docker compose cp modcord:/modcord/config/app_config.yml ./app_config.yml
-# edit it, then:
 docker compose cp ./app_config.yml modcord:/modcord/config/app_config.yml
 docker compose restart modcord
 ```
 
-Each release also publishes an image to Docker Hub (`honeyberries/modcord`, tagged with the version and `latest`; `amd64` and `arm64`), so you can `docker pull` it instead of building.
+Stop everything with `docker compose down`. `docker compose down -v` also deletes the volumes,
+which deletes the database. Do not run it on a server you care about.
 
-To run only the bot against an external database (for example Azure Postgres), build the image and pass the secrets with `--env-file`, mounting a config whose `database.url` points at that database:
+## Running it with Cargo (for testing)
+
+Run the bot from the project directory so it finds `.env`, `config/` and `logs/`:
 
 ```bash
-docker build -t modcord .
-docker run -d --name modcord --env-file .env -v modcord_config:/modcord/config modcord
+cp .env.example .env        # fill in the values, ideally for a test bot and test server
+cargo run                   # builds a debug build and starts the bot
+```
+
+Point `DB_URL` at a database you can throw away. For a quick check that the bot can connect,
+log in and register its commands, use `--runtest`:
+
+```bash
+cargo run -- --runtest
+```
+
+It waits up to 60 seconds for the bot to be ready, keeps it running for 5 seconds, shuts it
+down, and exits with code 0. If the bot is not ready in time, it exits with an error.
+
+## Cargo commands
+
+Cargo is Rust's build tool. These are the commands this project uses:
+
+| Command | What it does |
+| --- | --- |
+| `cargo build` | Compiles the bot into `target/debug/modcord`. Fast to build, slow to run |
+| `cargo build --release` | Compiles an optimised binary into `target/release/modcord`. This is what the releases ship |
+| `cargo run` | Builds if needed, then runs the bot. Anything after `--` goes to the bot, as in `cargo run -- --runtest` |
+| `cargo test` | Runs the unit tests. They need no network, no Docker and no Discord |
+| `cargo test -- --include-ignored` | Also runs the tests that need Docker (they start a throwaway PostgreSQL) |
+| `cargo fmt` | Formats the code. `cargo fmt --check` only reports differences and is what CI runs |
+| `cargo clippy --all-targets -- -D warnings` | Runs the linter over everything, including tests; any warning fails the run |
+| `cargo clean` | Deletes `target/`, the build output. It is safe to run at any time |
+
+`--locked` (for example `cargo build --locked`) makes Cargo use exactly the versions in
+`Cargo.lock`. CI always does this. Do not run `cargo update` unless you mean to change the
+dependencies.
+
+The live model test is off by default. It sends a real request to the model configured in
+`config/app_config.yml` and costs money:
+
+```bash
+MODCORD_LIVE_LLM=1 OPENAI_API_KEY=... cargo test --test live_llm -- --include-ignored --nocapture
 ```
 
 ## Commands
 
-Most commands require **Manage Server** (`/preferences`, `/setup`, `/exclude`, `/debug`) or **Administrator** (`/action`, `/rollback`, and the admin parts of `/appeal`). `/mod` needs Moderate Members, Kick Members, Ban Members or Administrator. `/shutdown` is limited to the bot operator.
+Commands are Discord slash commands. Permissions are checked in the bot, and a special user
+(listed in the `special_users` table) passes every permission check. The exception is `/mod`,
+which still applies the role hierarchy check to special users: it refuses a moderation that the
+role order does not allow, whoever asks.
 
-**`/preferences`** configures the bot for your server:
-- `ai`: enable or disable AI moderation
-- `rules_channel`, `audit_channel`: where rules are read from and actions are logged
-- `action`: enable or disable warn, delete, timeout, kick, or ban
-- `appeals`: allow or block appeals (default: allow)
-- `remove_on_delete`: whether deleted messages leave the queue (default: keep, to catch ghost pings)
-- `settings`: interactive view of current preferences
-- `reset`: restore defaults
+| Command | Who can use it | What it does |
+| --- | --- | --- |
+| `/mod warn\|timeout\|kick\|ban\|unban` | Any of Moderate Members, Kick Members, Ban Members, or Administrator | Moderate a user by hand |
+| `/action list\|user\|get` | Administrator | Browse stored moderation actions |
+| `/rollback action` | Administrator | Undo an action by its ID, where Discord allows it |
+| `/appeal submit` | Everyone, about their own actions | Appeal an action |
+| `/appeal list\|user\|get\|close` | Administrator | Review appeals |
+| `/preferences` | Manage Server | Turn AI moderation and each action type on or off, set the rules and audit channels, and more |
+| `/setup` | Manage Server | Check that the bot has the permissions and role order it needs |
+| `/exclude add\|remove\|list` | Manage Server | Users, roles and channels that moderation leaves alone |
+| `/debug refresh-rules\|show-rules\|purge` | Manage Server | Re-read the server rules from the rules channel, show them, or delete and recreate a text channel |
+| `/status health\|ping\|uptime\|guilds` | Everyone | Bot health and status |
+| `/shutdown` | Special users only | Stop the bot |
+| `/help`, `/faq` | Everyone | Help text |
 
-**`/mod`** takes manual action: `warn`, `timeout` (1-40,320 minutes), `kick`, `ban` (1-365 days), `unban`.
+When the bot joins a server, it finds the rules and audit-log channels, creates a private
+`modcord-audit-log` channel if the server has none that fits, and posts a welcome message.
 
-**`/action`** browses stored moderation actions (`list`, `user`, `get`). **`/rollback action`** reverses an action by ID. **`/appeal`** lets users `submit` an appeal (works in DMs); admins can `list`, `user`, `get` and `close` appeals.
+## Tests and CI
 
-**`/exclude`** (`add`, `remove`, `list`) exempts users, roles, or channels from moderation.
+Tests live in `src/` (unit tests next to the code they test), `tests/db.rs` (the database,
+against a PostgreSQL container, so they need Docker) and `tests/live_llm.rs` (the real model,
+opt-in).
 
-**Others:** `/status` (`health`, `ping`, `uptime`, `guilds`), `/setup` (checks permissions, channels and role order), `/help`, `/faq`, `/debug` (`refresh-rules`, `show-rules`, `purge`), `/shutdown`.
+`.github/workflows/rust.yml` runs these jobs:
 
-## Configuration
+- `other-systems` (every push and pull request): builds and runs the unit tests on macOS and
+  Windows.
+- `checks` (every push, pull request and release): `cargo fmt --check`, clippy, and
+  `cargo test --locked -- --include-ignored`.
+- `live-llm` (pushes and manual runs): asks the real model. It fails if `OPENAI_API_KEY` is not set.
+- `discord-smoke` (pushes and manual runs): starts the real bot with `--runtest`. It uses the
+  `DISCORD_BOT_TOKEN` and `OPENAI_API_KEY` secrets. Only one run at a time, because two bots
+  would share one gateway session.
 
-`config/app_config.yml` holds the database connection, cache refresh times, moderation timing, retention windows, AI settings, and fallback rules/guidelines for servers that set none. The database password comes from `POSTGRES_DB_PASSWORD`. Set the log level with `-DLOG_LEVEL=INFO|DEBUG|WARN|ERROR` (default INFO).
+The live jobs are skipped when `release.yml` calls `rust.yml`, so a release never contacts the
+model or Discord.
 
-```yaml
-moderation:
-  queue_duration: 30                # seconds before a batch is processed
-  num_history_context_messages: 50
-  history_context_max_age: 86400    # seconds
-  past_actions_lookback: 2592000    # seconds of a user's past actions shown to the AI (30 days)
-  # Optional: max_queue_size_per_guild (default 1000), discord_request_timeout (seconds, default 30)
+## Releases and deployment
 
-ai_settings:
-  base_url: "https://your-api-endpoint/v1"
-  model_name: "your-model-name"
-  api_request_timeout: 300          # seconds
-  reasoning_effort: "high"          # sent as reasoning.effort; blank = omit
-```
+The version is the `version` field in `Cargo.toml`.
 
-`config/system_prompt.md` is the system prompt that guides the LLM's decisions. Edit it to fit your community.
+- A push to `main` with a new version creates the release `v<version>`. The Linux binaries and
+  `modcord-<version>-SHA256SUMS` are attached first, then the Docker image `honeyberries/modcord`
+  is pushed (the version tag and `latest`, for amd64 and arm64). The binaries are:
+  - Linux, static (musl): `x86_64` and `aarch64`
+  - macOS: `macos-aarch64` (Apple silicon) and `macos-x86_64` (Intel)
+  - Windows: `windows-x86_64.exe`
+- The macOS and Windows binaries are built after the release exists and are added to it with
+  their own `.sha256` files. They are not needed by the deploy, so a failure there leaves the
+  Linux release and the deploy intact; rerun the failed job to add them.
+- The macOS and Windows binaries are not code-signed, so both systems warn before running a
+  downloaded one. Run a binary from the folder that holds `.env`.
+- Each release is deployed to the production VM. The deploy uploads the binary for the VM's
+  architecture and a deploy script (`deploy.sh`) to `~/Modcord`, then runs the script there. The
+  script stops the old bot, starts the `modcord` service and waits up to 90 s for `logs/ready`.
+  The bot creates that file once it has connected and registered its commands. The deploy fails at
+  once if the bot process exits before then, and checks that the bot process (not only the launcher)
+  is still alive a few seconds after the file appears.
+- The script does everything that can fail (copies, and writing the new launcher) while the old
+  bot still runs. Once the bot is stopped it only renames files, so a full disk cannot leave the
+  bot down. If the script is interrupted while the bot is stopped, it starts the service again.
+- Modcord's processes are found by name and by their working directory under `~/Modcord`. Other
+  processes on the VM, such as a `run.sh` elsewhere, are left alone. If the old bot does not exit
+  within 90 s it is killed. If it still runs, nothing is replaced.
+- If the health check fails, the deploy rolls back automatically: it stops the new bot, moves the
+  previous launcher (`run.sh.previous`) and binary (`modcord.previous`) back into place, starts
+  them, waits 30 s and exits with an error. The log says whether the rollback worked.
+- The service's `run.sh` restarts the bot if it exits with an error, waiting 10 s and then
+  doubling the wait up to 600 s. The wait starts again after a run of more than 10 minutes. If the
+  bot exits with status 0 (after `/shutdown`), `run.sh` exits too.
+- Nothing is deployed unless the version is new, except for a manual run.
+- A second deploy script run on the VM (for example after a dropped SSH session) exits at once,
+  changing nothing, while the first holds `~/Modcord/deploy.lock`.
+- Two runs never release or deploy at the same time. GitHub keeps one waiting job per group, so a
+  run that queues while another waits cancels it. A waiting manual deploy can therefore be
+  cancelled by a newer push; run it again once the other run has finished.
+- Deploy an existing release by hand: run the `Create Release` workflow with the `version`
+  input (for example `4.0.0`, without the `v`). A manual run with a version does not create a
+  release. The workflow cannot deploy a Java release (3.x): those releases have only the Java
+  jar, so use the manual rollback below instead.
 
-## Testing
+**One-time setup on the VM.** Run this once, so that `sudo rc-service modcord stop` waits for the bot
+to exit (TERM, then 30 s, then KILL):
 
 ```bash
-./gradlew test              # unit tests, no network or Docker
-./gradlew integrationTest   # needs Docker for a Testcontainers Postgres
+echo 'retry="TERM/30/KILL/5"' | sudo tee -a /etc/conf.d/modcord
 ```
 
-Some integration tests also need a live Discord bot or an LLM API key, and skip themselves if those aren't available.
+Without it OpenRC gives up after about 5 s. With start-stop-daemon the stop then reports a
+failure while the bot still runs, so a manual restart is unsafe and the deploy starts the old
+service again instead of replacing the bot.
 
-## Data handling and privacy
+`.github/workflows/docker.yml` builds the Docker image. It also runs on every push, but only
+builds there.
 
-This describes what the code does. It is not a privacy policy or terms of service. If you run a public instance, you are the operator and need your own policy and terms that match your deployment.
+## Rolling back to the Java release
 
-**Stored in PostgreSQL:** guild settings (preferences, rules, channel guidelines, exclusions) and moderation records (target user ID, action, reason, durations, deleted message IDs, reversals, and appeals including the appeal text).
+The Java release is `v3.12.5`. Rolling back is safe because the database is already at
+Liquibase changelog v23, which is the schema the Rust bot uses. The Rust bot adds no schema
+changes, so the Java bot still works against the same database.
 
-**Not stored:** message content. Messages are held in memory only while a batch is processed. The old `ai_log` table, which held AI conversations, was dropped in migration `changelog-v23.sql`.
+Rolling back to Java is a manual step. The release workflow cannot redeploy a Java version
+(3.x). Its automatic rollback returns to whatever ran before the deploy: the Java bot on the first
+Rust deploy, and the previous Rust version after that.
 
-**Sent to your LLM provider:** the batch's message text, images, usernames, user IDs, roles, join dates, each user's recent moderation actions and reasons, and your guild's rules and channel guidelines, sent to the endpoint in `ai_settings.base_url`. That provider's terms govern what happens to it. Pick one that fits your needs, or self-host a model.
+**On the VM.** The first Rust deploy keeps the Java launcher as `~/Modcord/run.sh.java`, and the
+Java jar is left at `~/Modcord/Modcord.jar`. To go back, use the steps in
+[Restarting the service by hand](#restarting-the-service-by-hand) and put the Java launcher in
+place of `run.sh`:
 
-**Leaving a guild:** when the bot is removed from a server, all of that server's stored data is deleted.
+```bash
+ssh ModcordVPS
+cd ~/Modcord
+sudo rc-service modcord stop
+# wait for the exit, then:
+sudo rc-service modcord zap
+cp run.sh.java run.sh
+sudo rc-service modcord start
+```
 
-**Retention:** a daily task enforces the `retention` settings in `config/app_config.yml`.
+The Java bot never creates `logs/ready`, so check its log instead of the ready file after a start.
+Nothing restarts the Java bot if it crashes under this service script: use
+`sudo rc-service modcord restart`.
 
-| Setting | Default | Effect |
-|---------|---------|--------|
-| `retention.actions_days` | 365 | Deletes older actions with their appeals, reversals, and deletions. Actions with an open appeal or an unexpired temporary ban are kept. |
-| `retention.appeal_text_days` | 90 | Redacts appeal text this long after the appeal is resolved. |
+### Restarting the service by hand
 
-If you change these, update your privacy policy to match.
+Use these steps after a manual stop, after `/shutdown`, or before a manual start. Never run `zap`
+while Modcord still runs: `zap` only clears OpenRC's record of the service.
 
-**Operators** of a self-hosted instance are responsible for publishing their own privacy policy and terms (including that message content goes to a third-party LLM), complying with the [Discord Terms](https://discord.com/terms), [Developer Policy](https://discord.com/developers/docs/policies-and-agreements/developer-policy), and applicable privacy law, and securing their database and credentials. The maintainers do not receive data from self-hosted instances.
+```bash
+ssh ModcordVPS
+cd ~/Modcord
+sudo rc-service modcord stop
+# Wait until no Modcord process is left. Stop can return before the bot has exited.
+modcord_running() {
+  for pid in $(sudo pgrep -f 'modcord|Modcord\.jar|run\.sh' 2>/dev/null); do
+    [ "$(sudo readlink /proc/$pid/cwd)" = "$HOME/Modcord" ] && return 0
+  done
+  return 1
+}
+while modcord_running; do sleep 1; done
+sudo rc-service modcord zap
+sudo rc-service modcord start
+```
 
-## Contributing
+If the bot does not exit after a minute, look at `/var/log/modcord.err` and `~/Modcord/logs/` before
+killing anything.
 
-Contributions are welcome. Run `./gradlew test` and `./gradlew spotlessApply` before opening a PR. By submitting a contribution you agree it is licensed under the [GPL-3.0](#license) like the rest of the project, and that you have the right to submit it.
+The service script is [`openrc/modcord`](openrc/modcord). It uses start-stop-daemon, so `/shutdown`
+keeps the bot down until the next `restart` or reboot. Install it on a new server with:
 
-## License
+```bash
+sudo install -m 755 openrc/modcord /etc/init.d/modcord
+sudo rc-update add modcord default
+```
 
-Modcord is licensed under the [GNU General Public License v3.0](LICENSE). Earlier versions of this README described a custom license, which no longer applies.
+After `/shutdown`, `status` reports `crashed` and `start` does nothing. Use
+`sudo rc-service modcord restart`.
 
-In short (the license text controls):
+**With Docker.** Check out the Java tag and rebuild from it:
 
-- You can use, modify, and redistribute Modcord, including commercially, under the GPL.
-- If you distribute it or a modified version (source or the compiled JAR), you must do so under the GPL-3.0, provide the corresponding source, mark your changes, and keep the copyright and license notices.
-- The GPL-3.0 is not the AGPL. Running a modified version privately, including as a hosted bot, does not require you to publish your source.
-- There is no warranty and no liability for moderation decisions, missed violations, or data loss (sections 15 and 16). AI moderation can be wrong, so staff should review actions and appeals.
+```bash
+git checkout v3.12.5
+docker compose up -d --build
+```
 
-Modcord depends on third-party libraries (JDA, HikariCP, Liquibase, and others), each under its own license. It is not affiliated with Discord Inc., OpenAI, or any LLM provider.
+Going back to the Rust bot later means checking out `main` again. The data stays in the same
+volumes.
 
-Copyright (C) 2026 Henry Ng and Modcord contributors.
+## Project layout
 
-## Support
+- `src/main.rs`: start-up and shutdown
+- `src/config.rs`: configuration, secrets, and the first-start files
+- `src/db/`: PostgreSQL access and the migration takeover
+- `src/ai/`: the model call, its input, schema, reply parsing and validation
+- `src/moderation/`: the per-server queues, batch building, and carrying out actions
+- `src/discord/`: the gateway connection, events, embeds, onboarding and permissions
+- `src/commands/`: slash commands and buttons, menus and modals
+- `src/tasks.rs`: rules and guidelines refresh, unbans, and data retention
+- `migrations/`: the schema, as sqlx migrations generated from the Liquibase changelogs
+- `resources/`: the default config and system prompt, compiled into the binary
 
-- [GitHub Issues](https://github.com/HoneyBerries/Modcord/issues)
-- [GitHub Discussions](https://github.com/HoneyBerries/Modcord/discussions)
-- Email: [henry.rainbowfish@gmail.com](mailto:henry.rainbowfish@gmail.com)
+## Licence
 
-## Stack
-
-Java 25, Gradle, JDA, PostgreSQL, Liquibase, and an OpenAI-compatible API.
-
-The previous Python version is on the [`old-python-version` branch](https://github.com/HoneyBerries/Modcord/tree/old-python-version). It predates the switch to GPL-3.0 and may have different license terms.
+See [LICENSE](LICENSE).

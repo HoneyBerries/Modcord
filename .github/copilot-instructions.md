@@ -4,123 +4,118 @@
 
 **Surface assumptions. Ask for clarification before implementing.**
 
-1. **State assumptions explicitly.** If the request is ambiguous, ask—don't guess.
-2. **Present tradeoffs.** If multiple approaches exist, lay them out. Let the human choose.
+1. **State assumptions explicitly.** If the request is ambiguous, ask instead of guessing.
+2. **Present tradeoffs.** If multiple approaches exist, lay them out and let the human choose.
 3. **Push back on scope.** If the request seems overcomplicated or vague, say so.
-4. **Stop if confused.** Name what's unclear. Don't code your way out of confusion.
+4. **Stop if confused.** Name what is unclear. Do not code your way out of confusion.
 
 ## During Implementation
 
 ### Simplicity First
 
-- **Minimum code that solves the problem.** No speculative features, no flexibility that wasn't asked for.
+- **Minimum code that solves the problem.** No speculative features, no flexibility that was not asked for.
 - **No abstractions for single-use code.** Avoid premature over-engineering.
 - **No error handling for impossible scenarios.**
 - If you write 200 lines and it could be 50, rewrite it.
 
 ### Surgical Changes
 
-- **Touch only what you must.** Every changed line should trace back to the user's request.
-- **Match existing style**, even if you'd do it differently.
-- **Don't "improve" unrelated code**, comments, or formatting.
-- **Clean up your own mess.** Remove imports/variables/functions that *your changes* made unused. Don't remove pre-existing dead code.
+- **Touch only what you must.** Every changed line should trace back to the request.
+- **Match the existing style**, even if you would do it differently.
+- **Do not "improve" unrelated code**, comments or formatting.
+- **Clean up your own mess.** Remove imports, variables and functions that your change made unused.
 
 ### Goal-Driven Execution
 
 **Define success criteria before and after each change.**
 
 - State a brief plan: `[Step] → verify: [check]`
-- Loop until verified. A change isn't done until you've checked it works.
-- After configuration changes (package.json, .env, gradle.kts): apply them (`npm install`, `pip install`, `./gradlew build`)
-- After starting a process: verify it's running and responsive.
+- Loop until verified. A change is not done until it has been checked.
+- After changing `Cargo.toml`, run `cargo build --locked` (or `cargo update` only if you mean to change versions).
 
 ## Build, Test, and Lint
 
 ### Prerequisites
-- **Java 25+** (required; the Gradle toolchain enforces it)
-- **PostgreSQL** for runtime; Docker for `runTest` and integration tests (Testcontainers)
+
+- **Rust** (stable, with `rustfmt` and `clippy`; install with [rustup](https://rustup.rs))
+- **Docker**, for the database tests and `docker compose`
 - Secrets in `.env` (copy from `.env.example`): `DISCORD_BOT_TOKEN`, `OPENAI_API_KEY`, `POSTGRES_DB_PASSWORD`
 
 ### Key Commands
 
 ```bash
-./gradlew assemble        # build the fat JAR (build/libs/modcord-all.jar)
-./gradlew run             # run the bot (DEBUG logging)
-./gradlew runTest         # boot Main against a throwaway Testcontainers Postgres, auto-shutdown after 5s
-./gradlew test            # unit tests (excludes the "integration" tag; no network/Docker)
-./gradlew integrationTest # tests tagged "integration" (Testcontainers Postgres; some need a Discord bot or LLM key and skip otherwise)
-./gradlew spotlessApply   # format code (there is no spotlessCheck)
+cargo build --locked                                 # compile the bot (target/debug/modcord)
+cargo run                                            # run the bot from the project directory
+cargo run -- --runtest                               # start, wait for Ready, shut down; exit 0 on success
+cargo test                                           # unit tests: offline, no Docker
+cargo test --locked -- --include-ignored             # everything local, including the Docker tests
+cargo fmt                                            # format (CI runs `cargo fmt --check`)
+cargo clippy --all-targets -- -D warnings            # lint; warnings fail the build
 
-# A single test class / method
-./gradlew test --tests "net.honeyberries.config.AppConfigTest"
+# A single test by name
+cargo test --locked <test_name>
 ```
+
+Use `--locked` so the versions in `Cargo.lock` are the ones tested.
 
 ## High-Level Architecture
 
-Modcord is an AI-powered Discord moderation bot that processes messages in context-aware batches. See `CLAUDE.md` for the full description; the short version:
+Modcord is an AI-powered Discord moderation bot. It reads messages in batches per server and asks an
+OpenAI-compatible model what to do. See `CLAUDE.md` for the full description; the short version:
 
-1. **Discord Gateway (JDA)** — `JDAManager` connects and registers listeners (`discord/listener/`) and slash command handlers (`discord/slashCommands/`).
-2. **Message pipeline** — `MessageListener` → `GlobalOrchestrationService` (per-guild queues, delayed batch run after `moderation.queue_duration`, in-flight tracking so a guild is never processed concurrently) → `GuildMessageProcessingService.runPipeline()`:
-   1. Take the queued messages (skip if empty or AI disabled for the guild)
-   2. Fetch historical context from Discord (`HistoryFetcher`)
-   3. Build a `GuildModerationBatch` (users, roles, channel guidelines, recent past actions)
-   4. Generate the dynamic JSON schema (`DynamicSchemaGenerator`) and system prompt (`DynamicSystemPrompt`, injecting guild rules and allowed actions)
-   5. Call `InferenceEngine` (OpenAI Responses API, stateless, single attempt)
-   6. Parse the JSON into `ActionData` (`ActionDataJSONParser`)
-   7. Persist actions (`GuildModerationActionsRepository`), then apply them in parallel via `ActionHandler` (DM user → delete messages → apply action → audit log)
-   8. Remove processed messages from the queue
-3. **Persistence** — PostgreSQL via HikariCP, schema managed by Liquibase (`src/main/resources/db/changelog/`), accessed through `*Repository` singletons. No message text or AI conversations are stored.
-4. **Background tasks** (`task/`) — `GuildRulesTask`, `ChannelGuidelinesTask`, `UnbanWatcherTask`, and the daily `RetentionPurgeTask`, all started from `Main`.
+1. **Gateway** (`src/discord/`): serenity with poise. `events.rs` turns gateway events into queued messages,
+   edits and deletions.
+2. **Queues** (`src/moderation/queue.rs`): pure per-server state. One worker per server waits `queue_duration`,
+   then takes the batch (`pipeline.rs`).
+3. **Run** (`src/moderation/pipeline.rs`): collect context (`collect.rs`), ask the model (`src/ai/`), validate the
+   answer (`ai/validate.rs`), record every action in the database, then carry them out (`execute.rs`).
+4. **Persistence** (`src/db/`): sqlx with PostgreSQL. Schema changes are numbered files in `migrations/`.
+5. **Background jobs** (`src/tasks.rs`): rules and guidelines refresh, unban watcher, daily retention purge.
 
 ### Configuration
-- `config/app_config.yml` (runtime settings) and `config/system_prompt.md` are git-ignored; they are created from the copies in `src/main/resources/` on first start. Update both when adding a setting.
-- Secrets come from `.env` or the process environment via `TokenManager`. `build.gradle.kts` also reads `.env` for the Liquibase Gradle task.
+
+- `config/app_config.yml` and `config/system_prompt.md` are written on first start from the copies compiled
+  into the binary (`resources/`). They are git-ignored. Update the `resources/` copy when you add a setting.
+- Secrets come from `.env` or the process environment. The process environment wins.
 
 ## Key Conventions
 
-### Null Safety & Type Annotations
-- Public APIs use `@NotNull`/`@Nullable` from `org.jetbrains.annotations`
-- Defensive checks: `Objects.requireNonNull()` for `@NotNull` parameters
+### Errors
 
-### Javadoc Standards
-- Public classes need class-level Javadoc (2-4 sentences explaining purpose)
-- Public methods need Javadoc with `@param`, `@return`, `@throws` where applicable
-- Override methods (e.g., `onSlashCommandInteraction`) should document triggers and side effects
-
-### Slash Command Handlers
-- Extend `ListenerAdapter` and override `onSlashCommandInteraction()`
-- Register the command structure in a `register*Commands(CommandListUpdateAction)` method and wire it in `JDAManager.registerCommands()`
-- Examples: `ModerationCommands.java`, `StatusCommands.java`
-
-### Singleton Pattern
-- Core services (`Database`, `AppConfig`, `JDAManager`, `GlobalOrchestrationService`, `InferenceEngine`, `ActionHandler`, repositories, etc.) use `getInstance()`
-- `InferenceEngine` initializes lazily on first use
-
-### JDA
-- Prefer `retrieve*` calls (`retrieveMemberById`, `retrieveUserById`, ...) over cache-only getters when the entity may not be cached
-
-### Testing
-- JUnit 5 with `@Nested` and `@DisplayName`
-- Anything touching a database, the LLM or Discord is `@Tag("integration")`; database tests extend `PostgresTestSupport` (Testcontainers)
-
-### Naming Conventions
-- ID wrappers: `GuildID`, `MessageID`, `ChannelID`, `UserID`, `RoleID`
-- Suffixes: `*Repository`, `*Service`, `*Listener`, `*Commands` / `*Command`, `*Task`
-
-### Package Organization (`net.honeyberries`)
-- `discord/` - JDA manager, listeners, slash commands
-- `database/` - `Database` and `repository/`
-- `services/` - orchestration and per-guild processing, notifications
-- `ai/` - inference, schema, prompt, AI input/output
-- `datatypes/` - records and IDs (`action`, `content`, `discord`, `preferences`)
-- `config/` - `AppConfig`
-- `action/` - `ActionHandler`, `RollbackHandler`
-- `message/` - history fetching, filtering, embed parsing
-- `preferences/` - `PreferencesManager`, `Onboarding`
-- `task/` - scheduled maintenance tasks
-- `ui/` - embed/UI builders
-- `util/` - helpers (`TokenManager`, `DiscordUtils`, ...)
+- `anyhow::Result` in application code; `thiserror` only where a caller matches on variants.
+- Add context with `.context(...)` rather than a bare `?` when the failure is not obvious.
+- No `unwrap()` or `expect()` on values that depend on runtime data.
+- Never silently drop an error: propagate it, or log it with context.
 
 ### Concurrency
-- `CompletableFuture` for AI inference; the pipeline joins the result on the scheduler thread
-- Prefer `Thread.startVirtualThread()` over `new Thread()` for new threads
+
+- Never hold a `std::sync::Mutex` guard across an `.await`.
+- Every network or database call that can hang needs a timeout.
+- Spawn long work as its own task on the shared `TaskTracker` rather than blocking an event handler.
+
+### Discord
+
+- Fetch entities from the API when they may not be cached; do not rely on cache-only lookups.
+- Keep the component `custom_id`s unchanged: buttons and menus on messages already posted keep working.
+
+### Tests
+
+- Pure logic gets unit tests next to the code (`#[cfg(test)] mod tests`).
+- Anything that needs Docker is marked `#[ignore = "needs Docker"]`.
+- The live model test is opt-in (`MODCORD_LIVE_LLM=1`).
+
+### Naming
+
+- Modules are nouns (`queue`, `pipeline`, `execute`); command groups live in `src/commands/`, one file each.
+- Discord IDs are serenity's `GuildId`, `UserId`, `ChannelId`, `MessageId`, `RoleId`.
+
+### Package Organization (`src/`)
+
+- `main.rs`: start-up and shutdown only
+- `config.rs`, `logging.rs`: configuration and logs
+- `db/`: PostgreSQL access and the Liquibase takeover
+- `ai/`: the model call, its input, schema, parsing and validation
+- `moderation/`: queues, pipeline, collection, execution, rollback
+- `discord/`: client, events, content, embeds, onboarding, permissions
+- `commands/`: slash commands and interactions
+- `tasks.rs`: background jobs

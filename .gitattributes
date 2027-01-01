@@ -1,0 +1,3 @@
+# The same line endings everywhere. Several files are compiled into the binary, and a migration whose
+# line endings differ no longer matches the checksum stored in the database.
+* text=auto eol=lf

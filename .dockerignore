@@ -1,11 +1,11 @@
 .git
 .github
-.gradle
-build
-.idea
+target
+tests
 .env
 .env.*
 !.env.example
 config
 logs
-*.md
+# Only the root-level Markdown files; resources/system_prompt.md is compiled into the binary.
+/*.md
