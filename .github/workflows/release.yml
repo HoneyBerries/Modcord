@@ -10,91 +10,180 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Existing release version to deploy (e.g. 1.2.3, no "v"). Leave blank for the current gradle.properties version.'
+        description: 'Existing release version to deploy (e.g. 4.0.1, no "v"). Leave blank for the version in Cargo.toml, which is released if it does not exist yet.'
         required: false
         type: string
 
 jobs:
-  unit-tests:
-    uses: ./.github/workflows/unit-tests.yml
+  checks:
+    uses: ./.github/workflows/rust.yml
+    with:
+      checks_only: true
     permissions:
       contents: read
-  release:
-    needs: unit-tests
-    runs-on: ubuntu-latest
-    outputs:
-      released: ${{ steps.check_release.outcome == 'failure' }}
-      version: ${{ steps.version.outputs.version }}
-    env:
-      DISCORD_BOT_TOKEN: ${{ secrets.DISCORD_BOT_TOKEN }}
-      OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
-      POSTGRES_DB_PASSWORD: ${{ secrets.POSTGRES_DB_PASSWORD }}
 
+  # Works out what this run does. A new release is made only from a push or a manual run without a
+  # version, and only when that version has no release yet. A manual run with a version deploys that
+  # existing release and never creates one.
+  plan:
+    needs: checks
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.plan.outputs.version }}
+      deploy_version: ${{ steps.plan.outputs.deploy_version }}
+      new: ${{ steps.plan.outputs.new }}
     steps:
       - uses: actions/checkout@v7
 
-      - name: Set up Java 25
-        uses: actions/setup-java@v6
-        with:
-          java-version: '25'
-          distribution: 'temurin'
-          cache: 'gradle'
-
-      - name: Grant execute permission for gradlew
-        run: chmod +x gradlew
-
-      - name: Build with Gradle
-        run: ./gradlew assemble
-
-      - name: Extract version from gradle.properties
-        id: version
-        run: |
-          VERSION=$(grep 'project_version=' gradle.properties | cut -d'=' -f2)
-          echo "version=$VERSION" >> $GITHUB_OUTPUT
-          echo "Extracted version: $VERSION"
-
-      - name: Check if release exists
-        id: check_release
-        continue-on-error: true
-        run: |
-          gh release view v${{ steps.version.outputs.version }} > /dev/null 2>&1
+      - name: Work out the version
+        id: plan
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          VERSION=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
+          if [ -z "$VERSION" ]; then
+            echo "::error::No version found in Cargo.toml"
+            exit 1
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+          if [ -n "$INPUT_VERSION" ]; then
+            echo "deploy_version=$INPUT_VERSION" >> "$GITHUB_OUTPUT"
+            echo "new=false" >> "$GITHUB_OUTPUT"
+            echo "Deploying the existing release $INPUT_VERSION"
+            exit 0
+          fi
+
+          echo "deploy_version=$VERSION" >> "$GITHUB_OUTPUT"
+          if gh release view "v$VERSION" > /dev/null 2>&1; then
+            echo "new=false" >> "$GITHUB_OUTPUT"
+            echo "Release v$VERSION already exists; nothing to publish"
+          else
+            echo "new=true" >> "$GITHUB_OUTPUT"
+            echo "Release v$VERSION is new"
+          fi
+
+  build:
+    needs: plan
+    if: needs.plan.outputs.new == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            arch: x86_64
+          - target: aarch64-unknown-linux-musl
+            arch: aarch64
+    env:
+      VERSION: ${{ needs.plan.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      # cross builds inside a container with the musl toolchain for the target
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cross
+
+      - name: Build a static binary
+        run: cross build --release --locked --target ${{ matrix.target }}
+
+      - name: Check that the binary is static
+        run: |
+          BINARY="target/${{ matrix.target }}/release/modcord"
+          if ! file "$BINARY" | grep -E 'statically linked|static-pie linked'; then
+            echo "::error::$BINARY is not statically linked"
+            exit 1
+          fi
+
+      - name: Name the binary after the release
+        run: |
+          mkdir -p dist
+          cp "target/${{ matrix.target }}/release/modcord" "dist/modcord-$VERSION-${{ matrix.arch }}"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: modcord-${{ matrix.arch }}
+          path: dist/modcord-${{ env.VERSION }}-${{ matrix.arch }}
+          if-no-files-found: error
+
+  release:
+    needs: [plan, build]
+    if: needs.plan.outputs.new == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.plan.outputs.version }}
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          pattern: modcord-*
+          path: dist
+          merge-multiple: true
+
+      - name: Checksums
+        working-directory: dist
+        run: sha256sum "modcord-$VERSION-"* > "modcord-$VERSION-SHA256SUMS"
 
       - name: Create Release
-        if: steps.check_release.outcome == 'failure'
         uses: ncipollo/release-action@v1
         with:
-          tag: v${{ steps.version.outputs.version }}
-          name: Release ${{ steps.version.outputs.version }}
-          artifacts: 'build/libs/*-all.jar'
+          tag: v${{ env.VERSION }}
+          name: Release ${{ env.VERSION }}
+          artifacts: 'dist/modcord-*'
           draft: false
           prerelease: false
           token: ${{ secrets.GITHUB_TOKEN }}
+
   docker:
-    needs: release
-    # Publish the image only for a newly created release
-    if: needs.release.outputs.released == 'true'
+    # Only for a release made by this run: a deploy of an old release does not republish its image
+    needs: [plan, release]
     uses: ./.github/workflows/docker.yml
     secrets: inherit
     permissions:
       contents: read
     with:
-      version: ${{ needs.release.outputs.version }}
+      version: ${{ needs.plan.outputs.version }}
       publish: true
+
   deploy:
-    needs: release
-    if: needs.release.outputs.released == 'true' || github.event_name == 'workflow_dispatch'
+    needs: [plan, release]
+    # Runs after a new release, or for a manual run that deploys an existing one. A push that
+    # publishes nothing deploys nothing.
+    if: >-
+      always() && needs.plan.result == 'success' &&
+      (needs.release.result == 'success' || (needs.release.result == 'skipped' && github.event_name == 'workflow_dispatch'))
     runs-on: ubuntu-latest
     permissions:
       contents: read
+    env:
+      VERSION: ${{ needs.plan.outputs.deploy_version }}
+      HOST: modcordgay.tailfb2424.ts.net
+      VM_USER: modcorduser
     steps:
-      - name: Download release JAR
-        run: gh release download "v$VERSION" --repo "$REPO" --pattern '*-all.jar' --dir dist
+      - name: Download the release binaries
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          VERSION: ${{ inputs.version || needs.release.outputs.version }}
-          REPO: ${{ github.repository }}
+        run: |
+          gh release download "v$VERSION" --repo "$GITHUB_REPOSITORY" --pattern "modcord-$VERSION-*" --dir dist
+          cd dist
+          sha256sum -c --ignore-missing "modcord-$VERSION-SHA256SUMS"
+
       - name: Connect to Tailscale
         uses: tailscale/github-action@v4
         with:
@@ -103,25 +192,60 @@ jobs:
           tags: tag:ci
           # Waits until your VM is reachable before continuing
           ping: modcordgay.tailfb2424.ts.net
-      - name: Copy JAR to VPS
-        uses: appleboy/scp-action@v1
+
+      - uses: webfactory/ssh-agent@v0.9.1
         with:
-          host: modcordgay.tailfb2424.ts.net
-          username: modcorduser
-          key: ${{ secrets.SSH_PRIVATE_KEY }}
-          source: "dist/*-all.jar"
-          target: "/home/modcorduser/Modcord/"
-          strip_components: 1
-      - name: Deploy
-        uses: appleboy/ssh-action@v1
-        with:
-          host: modcordgay.tailfb2424.ts.net
-          username: modcorduser
-          key: ${{ secrets.SSH_PRIVATE_KEY }}
-          script: |
-            cd /home/modcorduser/Modcord
-            sudo rc-service modcord stop
-            mv *-all.jar Modcord.jar
-            sudo rc-service modcord start
-            sleep 3
-            sudo rc-service modcord status > /dev/null 2>&1 && echo "✅ Modcord is running" || { echo "❌ Modcord failed to start"; exit 1; }
+          ssh-private-key: ${{ secrets.SSH_PRIVATE_KEY }}
+
+      # The VM is Alpine on either x86_64 or aarch64, so the binary is chosen by what it reports
+      - name: Detect the VM architecture
+        run: |
+          MACHINE=$(ssh -o StrictHostKeyChecking=accept-new "$VM_USER@$HOST" uname -m)
+          case "$MACHINE" in
+            x86_64) ARCH=x86_64 ;;
+            aarch64 | arm64) ARCH=aarch64 ;;
+            *) echo "::error::Unsupported VM architecture: $MACHINE"; exit 1 ;;
+          esac
+          echo "Deploying $ARCH to the VM"
+          echo "ARCH=$ARCH" >> "$GITHUB_ENV"
+
+      - name: Copy the binary to the VM
+        run: scp -o StrictHostKeyChecking=accept-new "dist/modcord-$VERSION-$ARCH" "$VM_USER@$HOST:Modcord/modcord-$VERSION"
+
+      # Keeps the Java jar and its launcher, so the previous release can be restored (see README).
+      - name: Replace the service binary and restart
+        run: |
+          ssh "$VM_USER@$HOST" sh -s -- "$VERSION" <<'REMOTE'
+          set -eu
+          version=$1
+          cd "$HOME/Modcord"
+          if [ ! -f "modcord-$version" ]; then
+            echo "The binary for $version was not uploaded" >&2
+            exit 1
+          fi
+          chmod 755 "modcord-$version"
+          if grep -q 'java' run.sh && [ ! -e run.sh.java ]; then
+            cp -p run.sh run.sh.java
+          fi
+          if [ -f modcord ]; then
+            cp -p modcord modcord.previous
+          fi
+          sudo rc-service modcord stop || true
+          mv -f "modcord-$version" modcord
+          cat > run.sh.new <<'LAUNCHER'
+          #!/bin/sh
+          # Started by the modcord OpenRC service. The bot reads .env and config/ from this directory.
+          cd "$(dirname "$0")" || exit 1
+          exec ./modcord
+          LAUNCHER
+          chmod 755 run.sh.new
+          mv run.sh.new run.sh
+          sudo rc-service modcord start
+          sleep 10
+          if sudo rc-service modcord status > /dev/null 2>&1; then
+            echo "Modcord $version is running"
+          else
+            echo "Modcord failed to start; the previous binary is in modcord.previous" >&2
+            exit 1
+          fi
+          REMOTE

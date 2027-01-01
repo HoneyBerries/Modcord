@@ -7,7 +7,14 @@ on:
   push:
   pull_request:
   workflow_dispatch:
+  # Called by release.yml, which needs only the checks: a release must not call the live model or Discord
   workflow_call:
+    inputs:
+      checks_only:
+        description: 'Run only the checks job'
+        required: false
+        default: false
+        type: boolean
 
 jobs:
   checks:
@@ -35,7 +42,7 @@ jobs:
 
   live-llm:
     # Not on pull_request: a branch with a pull request would pay for the same commit twice
-    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && !inputs.checks_only
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -67,7 +74,7 @@ jobs:
 
   discord-smoke:
     # Connects a real bot, so it runs only on pushes and manual runs, never on pull requests
-    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && !inputs.checks_only
     runs-on: ubuntu-latest
     timeout-minutes: 20
     # Two live bots would fight over one gateway session
