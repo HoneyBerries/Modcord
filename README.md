@@ -181,8 +181,9 @@ The version is the `version` field in `Cargo.toml`.
 - Each release is deployed to the production VM. The deploy uploads the binary for the VM's
   architecture and a deploy script (`deploy.sh`) to `~/Modcord`, then runs the script there. The
   script stops the old bot, starts the `modcord` service and waits up to 90 s for `logs/ready`.
-  The bot creates that file once it has connected and registered its commands. The deploy then
-  checks that the process is still alive a few seconds later.
+  The bot creates that file once it has connected and registered its commands. The deploy fails at
+  once if the bot process exits before then, and checks that the bot process (not only the launcher)
+  is still alive a few seconds after the file appears.
 - The script does everything that can fail (copies, and writing the new launcher) while the old
   bot still runs. Once the bot is stopped it only renames files, so a full disk cannot leave the
   bot down. If the script is interrupted while the bot is stopped, it starts the service again.
@@ -191,11 +192,13 @@ The version is the `version` field in `Cargo.toml`.
   within 90 s it is killed. If it still runs, nothing is replaced.
 - If the health check fails, the deploy rolls back automatically: it stops the new bot, moves the
   previous launcher (`run.sh.previous`) and binary (`modcord.previous`) back into place, starts
-  them and exits with an error. The log says whether the rollback worked.
+  them, waits 30 s and exits with an error. The log says whether the rollback worked.
 - The service's `run.sh` restarts the bot if it exits with an error, waiting 10 s and then
   doubling the wait up to 600 s. The wait starts again after a run of more than 10 minutes. If the
   bot exits with status 0 (after `/shutdown`), `run.sh` exits too.
 - Nothing is deployed unless the version is new, except for a manual run.
+- A second deploy script run on the VM (for example after a dropped SSH session) exits at once,
+  changing nothing, while the first holds `~/Modcord/deploy.lock`.
 - Two runs never release or deploy at the same time. GitHub keeps one waiting job per group, so a
   run that queues while another waits cancels it. A waiting manual deploy can therefore be
   cancelled by a newer push; run it again once the other run has finished.

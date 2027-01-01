@@ -181,7 +181,10 @@ Bump `version` in `Cargo.toml` to ship. Pushes without a bump publish and deploy
   asks OpenRC to stop, sends TERM to any Modcord process and KILLs after 90 s. Modcord processes are those whose name
   matches and whose working directory (or command line) is under `~/Modcord`; `sudo` is used so a root service is
   found. Only after the stop are there renames: `modcord.new` to `modcord`, `run.sh.new` to `run.sh`. It then starts
-  the service and waits up to 90 s for `logs/ready` and checks the bot is still alive 5 s later. On failure it stops
+  the service and waits up to 90 s for `logs/ready`. It fails at once if the Rust bot process is gone 5 s after the
+  start, and checks that process is still alive 5 s after ready (the launcher alone does not count). A second run
+  takes `~/Modcord/deploy.lock` (flock -n) before it touches any file, and exits without changing anything while the
+  first run holds it. Rollback waits 30 s before it checks the restored version. On failure it stops
   the new bot, moves `run.sh.previous` and `modcord.previous` back, starts them and exits 1. If the script dies while
   the bot is stopped, an EXIT trap starts the service. SIGHUP and SIGPIPE are ignored. The script runs under the VM's
   `sh` (busybox), so it must stay POSIX.

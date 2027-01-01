@@ -323,6 +323,10 @@ jobs:
           # directory, or by a command line that contains the ~/Modcord/ path). The pattern alone also matches
           # unrelated launchers such as /opt/other/run.sh.
           ANY_PATTERN='(^|/)modcord( |$)|Modcord\.jar|run\.sh'
+          # The Rust bot alone, and the bot or the Java jar. run.sh is left out of both: the launcher stays up
+          # after the bot exits, so it cannot show that the bot is running.
+          RUST_PATTERN='(^|/)modcord( |$)'
+          BOT_PATTERN='(^|/)modcord( |$)|Modcord\.jar'
           READY_WAIT=${MODCORD_READY_WAIT:-90}
           STOP_WAIT=${MODCORD_STOP_WAIT:-90}
           OURS=
@@ -335,19 +339,20 @@ jobs:
           }
 
           # Runs the modcord service with default signal handling, so the bot does not inherit the ignored
-          # signals. Its output is dropped, so the bot cannot hold on to the SSH session's streams.
+          # signals. Its output is dropped, so the bot cannot hold on to the SSH session's streams. Fd 9 (the
+          # deploy lock) is closed too, so the bot never keeps the lock after this script has exited.
           svc() {
             (
               trap - PIPE HUP
-              exec sudo -n rc-service modcord "$@" < /dev/null > /dev/null 2>&1
+              exec sudo -n rc-service modcord "$@" < /dev/null > /dev/null 2>&1 9>&-
             )
           }
 
-          # Sets OURS to the PIDs of the Modcord processes (the launcher and the bot). sudo lets a root service
-          # be seen and its cwd read.
+          # Sets OURS to the PIDs of the Modcord processes (the launcher and the bot) that match the pattern, by
+          # default any of them. sudo lets a root service be seen and its cwd read.
           find_ours() {
             OURS=
-            for pid in $(sudo -n pgrep -f "$ANY_PATTERN" 2>/dev/null || true); do
+            for pid in $(sudo -n pgrep -f "${1:-$ANY_PATTERN}" 2>/dev/null || true); do
               if [ "$pid" = "$$" ]; then
                 continue
               fi
@@ -432,8 +437,10 @@ jobs:
               fi
               sleep 1
               waited=$((waited + 1))
+              # Only the bot counts here: the launcher stays up while the bot is down. The launcher waits 10 s
+              # before it restarts a bot, so a bot that exits before ready is caught here, not restarted first.
               if [ "$waited" -ge 5 ]; then
-                find_ours
+                find_ours "$RUST_PATTERN"
                 if [ -z "$OURS" ]; then
                   msg "Modcord exited before it reported ready"
                   return 1
@@ -441,8 +448,8 @@ jobs:
               fi
             done
             sleep 5
-            find_ours
-            if [ -z "$OURS" ]; then
+            find_ours "$RUST_PATTERN"
+            if [ ! -f logs/ready ] || [ -z "$OURS" ]; then
               msg "Modcord stopped shortly after it reported ready"
               return 1
             fi
@@ -483,8 +490,9 @@ jobs:
               msg "ROLLBACK FAILED: rc-service could not start the previous version"
               return 1
             fi
-            sleep 5
-            find_ours
+            # The Java bot starts slowly, so the restored version gets 30 s before it is judged
+            sleep 30
+            find_ours "$BOT_PATTERN"
             if [ -z "$OURS" ]; then
               msg "ROLLBACK FAILED: the previous version is not running after the restart"
               return 1
@@ -519,6 +527,15 @@ jobs:
 
           cd "$HOME/Modcord"
           MODCORD_DIR=$(pwd -P)
+
+          # One deploy at a time. A second run could save the new launcher as "previous" and leave the server
+          # down, so it is refused before anything is copied or renamed. It exits here, before STOPPED is set,
+          # so the EXIT trap does nothing for it. The lock is held on fd 9 until this script exits.
+          exec 9> "$MODCORD_DIR/deploy.lock"
+          if ! flock -n 9; then
+            msg "Another deploy is running (it holds $MODCORD_DIR/deploy.lock); nothing was changed"
+            exit 1
+          fi
 
           if [ ! -f "modcord-$version" ]; then
             msg "The binary for $version was not uploaded"
@@ -651,10 +668,11 @@ jobs:
           exit 1
           DEPLOY
           chmod 755 deploy.sh
-          scp -o StrictHostKeyChecking=accept-new deploy.sh "$VM_USER@$HOST:Modcord/deploy.sh"
+          scp -o StrictHostKeyChecking=accept-new deploy.sh "$VM_USER@$HOST:Modcord/deploy.sh.new"
 
       # Stops the old bot, starts the new one, and rolls back to the previous launcher and binary
       # if it does not report ready. The script is in ~/Modcord/deploy.sh; its input is the version,
-      # which the plan job has already checked.
+      # which the plan job has already checked. The script is renamed into place, not written over, so
+      # a run still in progress keeps reading the old file.
       - name: Replace the service binary and restart
-        run: ssh -o StrictHostKeyChecking=accept-new "$VM_USER@$HOST" "sh Modcord/deploy.sh $VERSION" < /dev/null
+        run: ssh -o StrictHostKeyChecking=accept-new "$VM_USER@$HOST" "mv -f Modcord/deploy.sh.new Modcord/deploy.sh && sh Modcord/deploy.sh $VERSION" < /dev/null
