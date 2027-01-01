@@ -274,13 +274,8 @@ sudo rc-service modcord start
 If the bot does not exit after a minute, look at `/var/log/modcord.err` and `~/Modcord/logs/` before
 killing anything.
 
-The service script is [`openrc/modcord`](openrc/modcord). It uses start-stop-daemon, so `/shutdown`
-keeps the bot down until the next `restart` or reboot. Install it on a new server with:
-
-```bash
-sudo install -m 755 openrc/modcord /etc/init.d/modcord
-sudo rc-update add modcord default
-```
+The service script is `/etc/init.d/modcord` on the server. It uses start-stop-daemon, so `/shutdown`
+keeps the bot down until the next `restart` or reboot.
 
 After `/shutdown`, `status` reports `crashed` and `start` does nothing. Use
 `sudo rc-service modcord restart`.

@@ -169,7 +169,7 @@ Bump `version` in `Cargo.toml` to ship. Pushes without a bump publish and deploy
 - `ssh ModcordVPS` (host modcordgay.tailfb2424.ts.net, user modcorduser, Alpine Linux + OpenRC, passwordless
   sudo). The service is `modcord`: `sudo rc-service modcord start|stop|status`. OpenRC starts `~/Modcord/run.sh`,
   which changes to the bot's directory and runs `./modcord` in a restart loop (see the deploy notes below). OpenRC uses
-  start-stop-daemon with the script in `openrc/modcord`.
+  start-stop-daemon. The service script is `/etc/init.d/modcord` on the VM and is not in this repository.
 - Files in `~/Modcord`: `modcord` (the current Rust binary), `modcord.previous` and `run.sh.previous` (the binary
   and launcher before the last deploy, used by a rollback), `run.sh` and `run.sh.java` (the Java launcher, kept
   once for rollback), `Modcord.jar` (the Java jar, kept for rollback), `deploy.sh` (the last deploy script),
@@ -194,10 +194,10 @@ Bump `version` in `Cargo.toml` to ship. Pushes without a bump publish and deploy
   after an error exit (10 s, doubling to 600 s; back to 10 s after a run over 10 minutes). If the bot exits with
   status 0 (`/shutdown`), the launcher exits too. Do not write the word "java" in it: the deploy uses that word to
   recognise the Java launcher.
-- `openrc/modcord` does not restart anything itself: `run.sh` restarts the Rust bot after a crash, and `/shutdown`
+- The service script does not restart anything itself: `run.sh` restarts the Rust bot after a crash, and `/shutdown`
   keeps it down until the next `restart` or reboot (`status` then says `crashed`, and `start` does nothing). The
   Java launcher has no restart loop. A manual stop needs `retry="TERM/30/KILL/5"` in `/etc/conf.d/modcord` (README).
-  The deploy does not install the service script: copy a changed one to the VM by hand.
+  The deploy does not install or change the service script.
 - The VM's `config/` is separate from the repository. Apply a config change there by hand, after a backup.
 - The production database is Azure PostgreSQL. Its password is only in the VM's `.env`. `psql` is installed
   on the VM. Query it read-only.
