@@ -143,9 +143,9 @@ pub async fn decide(
     if batch.subjects().next().is_none() {
         return Ok(Vec::new());
     }
-    let input = input::user_message(batch, Utc::now())?;
+    let content = input::user_content(batch, Utc::now())?;
     let schema = schema::output_schema(batch, preferences);
-    let reply = llm.generate(instructions, input, schema).await?;
+    let reply = llm.generate(instructions, content, schema).await?;
     tracing::debug!("Model reply for server {}: {reply}", batch.guild_id);
     let decisions = parser::parse(&reply)?;
     Ok(validate::actions(
@@ -244,9 +244,7 @@ mod tests {
     /// A provider that answers every request with `answer` as the model's text.
     async fn model(answer: &Value) -> (MockServer, Llm) {
         let server = MockServer::start().await;
-        let reply = json!({"output": [{"type": "message", "content": [
-            {"type": "output_text", "text": answer.to_string()},
-        ]}]});
+        let reply = json!({"choices": [{"message": {"content": answer.to_string()}}]});
         Mock::given(wiremock::matchers::any())
             .respond_with(ResponseTemplate::new(200).set_body_json(reply))
             .mount(&server)
@@ -297,12 +295,15 @@ mod tests {
 
         let requests = server.received_requests().await.unwrap();
         let body: Value = serde_json::from_slice(&requests[0].body).unwrap();
-        assert_eq!(body["instructions"], "instructions");
         assert_eq!(
-            body["text"]["format"]["schema"].to_string(),
+            body["messages"][0],
+            json!({"role": "system", "content": "instructions"})
+        );
+        assert_eq!(
+            body["response_format"]["json_schema"]["schema"].to_string(),
             schema::output_schema(&batch, &preferences).to_string()
         );
-        let sent = body["input"][0]["content"][0]["text"].as_str().unwrap();
+        let sent = body["messages"][1]["content"][0]["text"].as_str().unwrap();
         assert!(sent.contains(r#""message_id":"103""#));
     }
 

@@ -13,7 +13,7 @@ bot can adopt an existing Java installation. See [Rolling back to the Java relea
 
 - A Discord application with a bot user. Turn on the privileged **Server Members** and
   **Message Content** intents in the Developer Portal.
-- An API key, endpoint and model name for an OpenAI-compatible Responses API. The endpoint and
+- An API key, endpoint and model name for an OpenAI-compatible Chat Completions API with structured output. The endpoint and
   model have no default; set them in `config/app_config.yml`.
 - PostgreSQL 18 (the Docker Compose file runs one for you).
 - For the Docker route: Docker with Compose. For the Cargo route: the Rust toolchain

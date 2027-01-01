@@ -265,7 +265,7 @@ impl Harness {
     /// Mounts are used in the order they were added, so a failure followed by a success works.
     pub async fn model_answers(&self, response: ResponseTemplate, times: Option<u64>) {
         let mock = Mock::given(method("POST"))
-            .and(path("/v1/responses"))
+            .and(path("/v1/chat/completions"))
             .respond_with(response);
         let mock = match times {
             Some(times) => mock.up_to_n_times(times),
@@ -350,21 +350,18 @@ pub fn set_up_preferences(ai_enabled: bool) -> GuildPreferences {
     preferences
 }
 
-/// The model's reply, as the Responses API sends it: the JSON the bot asked for, in an output message.
+/// The model's reply, as Chat Completions sends it: the JSON the bot asked for, in the message.
 pub fn model_reply(users: Value) -> ResponseTemplate {
     let text = json!({"guild_id": GUILD.to_string(), "users": users}).to_string();
     ResponseTemplate::new(200).set_body_json(json!({
-        "id": "resp_test",
-        "object": "response",
-        "created_at": 0,
+        "id": "chatcmpl_test",
+        "object": "chat.completion",
+        "created": 0,
         "model": "test-model",
-        "status": "completed",
-        "output": [{
-            "id": "msg_test",
-            "type": "message",
-            "role": "assistant",
-            "status": "completed",
-            "content": [{"type": "output_text", "text": text, "annotations": []}],
+        "choices": [{
+            "index": 0,
+            "message": {"role": "assistant", "content": text},
+            "finish_reason": "stop",
         }],
     }))
 }

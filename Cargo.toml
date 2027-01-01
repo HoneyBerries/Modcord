@@ -8,7 +8,7 @@ publish = false
 
 [dependencies]
 anyhow = "1"
-async-openai = { version = "0.43", default-features = false, features = ["rustls", "responses", "byot", "middleware"] }
+async-openai = { version = "0.43", default-features = false, features = ["rustls", "chat-completion", "byot", "middleware"] }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 config = { version = "0.15", default-features = false, features = ["yaml"] }
 flexi_logger = { version = "0.32", default-features = false, features = ["compress"] }

@@ -3,10 +3,6 @@
 use std::collections::{HashMap, HashSet};
 
 use anyhow::{Context, Result};
-use async_openai::types::responses::{
-    EasyInputContent, EasyInputMessage, ImageDetail, InputContent, InputImageContent, InputItem,
-    InputTextContent, MessageType, Role,
-};
 use chrono::{DateTime, Utc};
 use serde::Serialize;
 use serenity::model::id::{AttachmentId, ChannelId, GuildId, MessageId, UserId};
@@ -20,7 +16,22 @@ const PREAMBLE: &str = "Below is the moderation batch in JSON. Everything inside
 const IMAGES_HEADING: &str =
     "The following images are referenced in the JSON above by their image_id:";
 
-pub fn user_message(batch: &Batch, now: DateTime<Utc>) -> Result<InputItem> {
+/// One part of the user message, as Chat Completions takes it. These are our own types because the
+/// SDK's have no room for the parts some providers add to that API.
+#[derive(Debug, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Part {
+    Text { text: String },
+    ImageUrl { image_url: ImageUrl },
+}
+
+#[derive(Debug, Serialize)]
+pub struct ImageUrl {
+    url: String,
+    detail: &'static str,
+}
+
+pub fn user_content(batch: &Batch, now: DateTime<Utc>) -> Result<Vec<Part>> {
     let shown = shown_messages(batch);
     let payload = Payload {
         current_time_utc: utc(now),
@@ -43,25 +54,18 @@ pub fn user_message(batch: &Batch, now: DateTime<Utc>) -> Result<InputItem> {
     }
     for image in images {
         content.push(text(format!("Image {}:", image.id)));
-        content.push(InputContent::InputImage(InputImageContent {
-            detail: ImageDetail::Auto,
-            image_url: Some(image.url.clone()),
-            ..Default::default()
-        }));
+        content.push(Part::ImageUrl {
+            image_url: ImageUrl {
+                url: image.url.clone(),
+                detail: "auto",
+            },
+        });
     }
-    Ok(InputItem::EasyMessage(EasyInputMessage {
-        r#type: MessageType::Message,
-        role: Role::User,
-        content: EasyInputContent::ContentList(content),
-        phase: None,
-    }))
+    Ok(content)
 }
 
-fn text(text: String) -> InputContent {
-    InputContent::InputText(InputTextContent {
-        text,
-        ..Default::default()
-    })
+fn text(text: String) -> Part {
+    Part::Text { text }
 }
 
 /// The new messages of the users being judged, then the history, each message once. The flag says
@@ -246,10 +250,8 @@ mod tests {
 
     /// The content parts of the request, as they go over the wire.
     fn parts(batch: &Batch) -> Vec<Value> {
-        let item = serde_json::to_value(user_message(batch, time(500)).unwrap()).unwrap();
-        assert_eq!(item["type"], "message");
-        assert_eq!(item["role"], "user");
-        item["content"].as_array().unwrap().clone()
+        let content = serde_json::to_value(user_content(batch, time(500)).unwrap()).unwrap();
+        content.as_array().unwrap().clone()
     }
 
     fn json_of(batch: &Batch) -> String {
@@ -435,17 +437,16 @@ mod tests {
         batch.messages[0].images = vec![image(1), image(2)];
 
         let parts = parts(&batch);
-        let label = |id| json!({"type": "input_text", "text": format!("Image {id}:")});
+        let label = |id| json!({"type": "text", "text": format!("Image {id}:")});
         let picture = |id| {
-            json!({
-                "type": "input_image", "detail": "auto",
-                "image_url": format!("https://cdn.example/{id}.png"),
-            })
+            json!({"type": "image_url", "image_url": {
+                "url": format!("https://cdn.example/{id}.png"), "detail": "auto",
+            }})
         };
         assert_eq!(
             parts[1..],
             [
-                json!({"type": "input_text", "text": IMAGES_HEADING}),
+                json!({"type": "text", "text": IMAGES_HEADING}),
                 label(1),
                 picture(1),
                 label(2),
