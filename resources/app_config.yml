@@ -87,3 +87,10 @@ ai_settings:
   # Leave blank to omit the field and use the model's default.
   reasoning_effort: ""
 
+  # Most images sent with one request. Providers refuse a whole request with more media than they
+  # take, so lower this to your provider's limit. 0 sends none.
+  max_images: 16
+
+  # Most videos and GIFs sent with one request, from new messages only. Set it to 0 for a model
+  # that takes no video.
+  max_videos: 4

@@ -125,7 +125,8 @@ pub async fn build_batch(
 }
 
 /// Discord often adds a link's embed just after the message arrives, so the fetched copy of a queued
-/// message can show media that the queued one does not.
+/// message can show media that the queued one does not. Only messages within the fetched page can
+/// gain media.
 fn add_late_media(messages: &mut [ChatMessage], fetched: &[Message]) {
     for copy in fetched {
         if let Some(message) = messages.iter_mut().find(|message| message.id == copy.id) {
@@ -323,6 +324,7 @@ mod tests {
             id: "101-1".into(),
             url: "https://media.example/101.mp4".into(),
             kind: MediaKind::Video,
+            size: None,
         }];
         assert_eq!(queued, [expected, message(102, 30, 10)]);
 

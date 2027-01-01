@@ -29,6 +29,8 @@ const DEFAULT_QUEUE_SIZE: i64 = 1000;
 const DEFAULT_DISCORD_TIMEOUT_SECS: i64 = 30;
 const DEFAULT_ACTION_RETENTION_DAYS: i64 = 365;
 const DEFAULT_APPEAL_TEXT_RETENTION_DAYS: i64 = 90;
+const DEFAULT_MAX_IMAGES: i64 = 16;
+const DEFAULT_MAX_VIDEOS: i64 = 4;
 
 /// Writes the default files where they are missing. Existing files are never touched.
 pub fn create_missing_files(base: &Path) -> Result<()> {
@@ -270,6 +272,9 @@ pub struct AiConfig {
     pub request_timeout: Duration,
     /// `None` leaves the field out of requests.
     pub reasoning_effort: Option<String>,
+    /// The most images, and videos, one request carries.
+    pub max_images: usize,
+    pub max_videos: usize,
 }
 
 impl Config {
@@ -401,6 +406,16 @@ impl Config {
                     .reasoning_effort
                     .map(|effort| effort.trim().to_owned())
                     .filter(|effort| !effort.is_empty()),
+                max_images: media_limit(
+                    "ai_settings.max_images",
+                    ai_settings.max_images,
+                    DEFAULT_MAX_IMAGES,
+                )?,
+                max_videos: media_limit(
+                    "ai_settings.max_videos",
+                    ai_settings.max_videos,
+                    DEFAULT_MAX_VIDEOS,
+                )?,
             },
             generic_server_rules: texts.server_rules,
             generic_channel_guidelines: texts.channel_guidelines,
@@ -419,6 +434,12 @@ fn whole_seconds(name: &str, value: i64) -> Result<Duration> {
 fn seconds(name: &str, value: f64) -> Result<Duration> {
     Duration::try_from_secs_f64(value)
         .with_context(|| format!("{name} is not a valid number of seconds (got {value})"))
+}
+
+/// A missing value means the default; 0 means none.
+fn media_limit(name: &str, value: Option<i64>, default: i64) -> Result<usize> {
+    usize::try_from(value.unwrap_or(default))
+        .with_context(|| format!("{name} must not be negative"))
 }
 
 /// Missing and non-positive values mean the default, never "delete immediately".
@@ -470,6 +491,8 @@ struct RawAi {
     model_name: String,
     api_request_timeout: i64,
     reasoning_effort: Option<String>,
+    max_images: Option<i64>,
+    max_videos: Option<i64>,
 }
 
 #[cfg(test)]
@@ -562,6 +585,7 @@ mod tests {
         assert_eq!(config.retention.appeal_text_days, 90);
         assert_eq!(config.ai.request_timeout, Duration::from_secs(300));
         assert_eq!(config.ai.reasoning_effort, None);
+        assert_eq!((config.ai.max_images, config.ai.max_videos), (16, 4));
         assert!(config.generic_server_rules.contains("Be respectful"));
         assert_eq!(config.generic_channel_guidelines, "No specific guidelines.");
         assert!(config.system_prompt.contains("<|SERVER_RULES_INJECT|>"));
@@ -674,6 +698,8 @@ mod tests {
             ),
             ("history_context_max_age", "history_context_max_age: -0.5"),
             ("past_actions_lookback", "past_actions_lookback: 0"),
+            ("max_images", "max_images: -1"),
+            ("max_videos", "max_videos: -1"),
         ] {
             let error = error_for(key, replacement);
             assert!(error.contains(key), "{replacement}: {error}");
@@ -726,6 +752,21 @@ mod tests {
 
         let slash = with_line("base_url", "base_url: \"http://llm:8000/v1/\"");
         assert_eq!(parse(&slash).unwrap().ai.base_url, "http://llm:8000/v1");
+    }
+
+    #[test]
+    fn media_limits_are_optional_and_zero_means_none() {
+        let limits = |images: &str, videos: &str| {
+            let yaml = with_line("max_images", images);
+            let yaml = yaml.replace("max_videos: 4", videos);
+            let ai = parse(&yaml).unwrap().ai;
+            (ai.max_images, ai.max_videos)
+        };
+        // An existing install has neither key.
+        assert_eq!(limits("", ""), (16, 4));
+        assert_eq!(limits("max_images:", "max_videos:"), (16, 4));
+        assert_eq!(limits("max_images: 0", "max_videos: 0"), (0, 0));
+        assert_eq!(limits("max_images: 1", "max_videos: 5"), (1, 5));
     }
 
     #[test]

@@ -3,26 +3,69 @@
 
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use async_openai::Client;
 use async_openai::config::OpenAIConfig;
 use async_openai::error::OpenAIError;
 use async_openai::middleware::HttpRequestFactory;
 use chrono::{DateTime, Utc};
+use reqwest::StatusCode;
 use reqwest::header::HeaderValue;
 use serde_json::{Value, json};
 
-use super::input::Part;
+use super::input::{MediaCount, Part};
 use crate::config::AiConfig;
 
 const SCHEMA_NAME: &str = "dynamic_output_schema";
 /// How much of a provider's own words goes into an error message.
 const EXCERPT_CHARS: usize = 300;
 
+/// The provider answered with a failure status.
+#[derive(Debug, thiserror::Error)]
+#[error("the provider answered {status}: {excerpt}")]
+struct StatusError {
+    status: StatusCode,
+    excerpt: String,
+}
+
+/// What a failed request says about asking again with less media.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Failure {
+    /// A bad key or a rate limit: less media cannot help.
+    Final,
+    /// Every further wait may be as long, so only one more attempt is worth it.
+    TimedOut,
+    /// Possibly one of the files. A 403 or 404 belongs here: a provider that cannot download a link
+    /// may pass such a status on.
+    MaybeMedia,
+}
+
+impl Failure {
+    pub fn of(error: &anyhow::Error) -> Self {
+        for cause in error.chain() {
+            if let Some(StatusError { status, .. }) = cause.downcast_ref() {
+                return match *status {
+                    StatusCode::UNAUTHORIZED | StatusCode::TOO_MANY_REQUESTS => Self::Final,
+                    StatusCode::REQUEST_TIMEOUT | StatusCode::GATEWAY_TIMEOUT => Self::TimedOut,
+                    _ => Self::MaybeMedia,
+                };
+            }
+            if cause
+                .downcast_ref::<reqwest::Error>()
+                .is_some_and(reqwest::Error::is_timeout)
+            {
+                return Self::TimedOut;
+            }
+        }
+        Self::MaybeMedia
+    }
+}
+
 pub struct Llm {
     client: Client<OpenAIConfig>,
     model: String,
     reasoning_effort: Option<String>,
+    media_limits: MediaCount,
     outcomes: Mutex<Outcomes>,
 }
 
@@ -58,8 +101,17 @@ impl Llm {
             client: Client::build(http, endpoint).with_http_service(transport),
             model: config.model_name.clone(),
             reasoning_effort: config.reasoning_effort.clone(),
+            media_limits: MediaCount {
+                images: config.max_images,
+                videos: config.max_videos,
+            },
             outcomes: Mutex::default(),
         })
+    }
+
+    /// The most media one request may carry.
+    pub(super) fn media_limits(&self) -> MediaCount {
+        self.media_limits
     }
 
     pub fn last_success(&self) -> Option<DateTime<Utc>> {
@@ -74,8 +126,9 @@ impl Llm {
         self.outcomes.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// The text of the model's reply to `content`, constrained to `schema`. One attempt: a batch that
-    /// fails is dropped rather than paid for again.
+    /// The text of the model's reply to `content`, constrained to `schema`. One request, never
+    /// repeated as it was, so nothing is paid for twice. [`super::decide`] only asks again with less
+    /// media.
     pub(super) async fn generate(
         &self,
         instructions: &str,
@@ -123,7 +176,17 @@ impl Llm {
                     excerpt(&body)
                 )
             }
-            Err(error) => return Err(error).context("the request to the model failed"),
+            Err(error) => {
+                // The SDK's wrapper hides the status from `anyhow`, so it is taken out first.
+                let error = match error {
+                    OpenAIError::Boxed(inner) => match inner.downcast::<StatusError>() {
+                        Ok(status) => anyhow::Error::new(*status),
+                        Err(other) => anyhow!(other),
+                    },
+                    other => anyhow::Error::new(other),
+                };
+                return Err(error.context("the request to the model failed"));
+            }
         };
         reply_text(&reply)
     }
@@ -144,8 +207,10 @@ async fn send(
         .text()
         .await
         .unwrap_or_else(|error| format!("(the body could not be read: {error})"));
-    let message = format!("the provider answered {status}: {}", excerpt(&body));
-    Err(OpenAIError::Boxed(message.into()))
+    Err(OpenAIError::Boxed(Box::new(StatusError {
+        status,
+        excerpt: excerpt(&body).to_owned(),
+    })))
 }
 
 fn excerpt(text: &str) -> &str {
@@ -222,6 +287,8 @@ mod tests {
             model_name: "some/model".into(),
             request_timeout: Duration::from_secs(5),
             reasoning_effort: Some("xhigh-provider-only".into()),
+            max_images: 16,
+            max_videos: 4,
         }
     }
 
@@ -420,6 +487,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn statuses_say_whether_less_media_can_help() {
+        for (status, expected) in [
+            (401, Failure::Final),
+            (404, Failure::MaybeMedia),
+            (408, Failure::TimedOut),
+            (504, Failure::TimedOut),
+            (429, Failure::Final),
+            (400, Failure::MaybeMedia),
+            (403, Failure::MaybeMedia),
+            (413, Failure::MaybeMedia),
+            (415, Failure::MaybeMedia),
+            (422, Failure::MaybeMedia),
+            (500, Failure::MaybeMedia),
+        ] {
+            let server = provider(ResponseTemplate::new(status)).await;
+            let llm = Llm::new(&config(&server), "sk-test").unwrap();
+            let error = generate(&llm).await.unwrap_err();
+            assert_eq!(Failure::of(&error), expected, "{status}: {error:#}");
+        }
+    }
+
+    #[tokio::test]
     async fn long_error_bodies_are_cut_short() {
         let response = ResponseTemplate::new(422).set_body_string("é".repeat(5000));
         let error = failure(response).await;
@@ -440,6 +529,7 @@ mod tests {
                 .is_some_and(reqwest::Error::is_timeout)
         });
         assert!(timed_out, "{error:#}");
+        assert_eq!(Failure::of(&error), Failure::TimedOut);
         assert!(llm.last_failure().is_some());
     }
 
@@ -450,6 +540,8 @@ mod tests {
             model_name: "m".into(),
             request_timeout: Duration::from_secs(1),
             reasoning_effort: None,
+            max_images: 16,
+            max_videos: 4,
         };
         let error = Llm::new(&config, "sk-secret\n").err().unwrap();
         assert!(!format!("{error:#}").contains("sk-secret"));

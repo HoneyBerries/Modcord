@@ -15,7 +15,7 @@ use chrono::{DateTime, TimeDelta, Utc};
 use modcord::model::{Action, ActionType, Exempt};
 use serde_json::{Value, json};
 use uuid::Uuid;
-use wiremock::matchers::{method, path_regex};
+use wiremock::matchers::{body_string_contains, method, path_regex};
 use wiremock::{Mock, ResponseTemplate};
 
 use support::discord::{
@@ -170,6 +170,43 @@ async fn gifs_reach_the_model_as_videos_even_when_the_embed_comes_late() -> Resu
     ] {
         assert!(parts[2..].chunks(2).any(|sent| sent == pair), "{parts:?}");
     }
+    harness.shutdown().await
+}
+
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn a_video_the_provider_refuses_does_not_cost_the_batch() -> Result<()> {
+    const UPLOAD: &str = "https://cdn.example/attachments/clip.mp4";
+
+    let harness = Harness::start().await?;
+    harness.save_preferences(&set_up_preferences(true)).await?;
+    // Mounted first, so it wins over the answer below.
+    Mock::given(body_string_contains("video_url"))
+        .respond_with(ResponseTemplate::new(415))
+        .mount(&harness.llm)
+        .await;
+    harness
+        .model_answers(model_reply(json!([decision(ALICE, "warn", "spam")])), None)
+        .await;
+
+    let mut upload = discord::message(3_001, GENERAL, &alice(), "buy my coins", Utc::now());
+    upload["attachments"] = json!([{
+        "id": "7001", "filename": "clip.mp4", "size": 1, "width": 10, "height": 10,
+        "url": UPLOAD, "proxy_url": UPLOAD,
+    }]);
+    let mark = harness.mark().await;
+    harness.gateway.dispatch("MESSAGE_CREATE", upload);
+    let calls = harness.settled_mutations(mark, 3).await?;
+
+    assert_eq!(lines(&calls), notice(&[]));
+    assert_eq!(
+        harness.stored_actions(GUILD).await?,
+        [guild_action("WARN", ALICE, "spam", 0, 0)]
+    );
+    let inputs = harness.model_inputs().await;
+    assert_eq!(inputs.len(), 2);
+    assert!(inputs[0].contains("video_url") && !inputs[0].contains(r#"media_not_shown\":"#));
+    assert!(!inputs[1].contains("video_url") && inputs[1].contains(r#"media_not_shown\":1"#));
     harness.shutdown().await
 }
 

@@ -73,6 +73,12 @@ dropped, and in-progress runs get up to 10 seconds to finish.
 3. `moderation/pipeline.rs`: one worker task per server with queued messages. It waits out the window,
    takes the batch, then `collect::build_batch` fetches history and member details (each Discord call has
    a timeout), and `ai::decide` asks the model. Messages that arrive during a run wait for the next one.
+   Images, videos and GIFs go with the request up to `ai_settings.max_images` / `max_videos` (new
+   messages first, authors taking turns; history only fills spare image places; videos never from
+   history, and no upload over 50 MiB as video), and each message says how many it is not showing
+   (`media_not_shown`). One bad file fails a whole request, so a failed one is asked again with less:
+   media of new messages only, then their images only, then none, skipping a step that would send the
+   same. A timeout (ours, 408 or 504) goes straight to none; 401 and 429 are not asked again.
 4. Every decided action is written to the database with `db.record_action` before Discord is touched. An
    action that cannot be recorded is not carried out, so a temporary ban is never applied without a record
    that will lift it.
@@ -127,7 +133,7 @@ Each job skips its run with a warning if the database does not answer a ping.
 - `src/app.rs`: `App`, the shared state, and the per-server settings cache. Settings writes go through `App`
   (which calls `forget_guild`), not straight to `Db`, or stale values are served.
 - `src/db/`: PostgreSQL access, migrations, the Liquibase takeover
-- `src/ai/`: the model call (`inference`), the batch sent to it (`input`), the JSON schema (`schema`),
+- `src/ai/`: the model call (`inference`), the batch sent to it and which media go with it (`input`), the JSON schema (`schema`),
   reply parsing (`parser`), the system prompt (`prompt`), and checks on the reply (`validate`)
 - `src/moderation/`: queues, pipeline, batch collection, execution, rollback
 - `src/discord/`: client setup, events, content rendering, embeds, onboarding, permissions

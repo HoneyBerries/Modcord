@@ -159,18 +159,21 @@ fn uploads(message: &Message) -> impl Iterator<Item = Media> {
             id: attachment.id.to_string(),
             url: attachment.url.clone(),
             kind: upload_kind(attachment)?,
+            size: Some(attachment.size),
         })
     })
 }
 
-/// The video files behind linked GIFs (Tenor, Giphy). Other embeds' videos, such as YouTube's, are
-/// player pages rather than files.
+/// The video files behind linked GIFs (Tenor, Giphy). Other embeds' videos are left out: many are
+/// player pages, as YouTube's are, and although some are files, such as a pasted .mp4 link, the
+/// embed does not say which.
 fn gif_urls(message: &Message) -> impl Iterator<Item = &str> {
     message
         .embeds
         .iter()
         .filter(|embed| embed.kind.as_deref() == Some("gifv"))
         .filter_map(|embed| Some(embed.video.as_ref()?.url.as_str()))
+        .filter(|url| url.starts_with("https://"))
 }
 
 /// Gives the GIF the first number that no other item of the message has.
@@ -185,6 +188,7 @@ fn add_gif(media: &mut Vec<Media>, message: MessageId, url: &str) {
         id,
         url: url.to_owned(),
         kind: MediaKind::Video,
+        size: None,
     });
 }
 
@@ -581,6 +585,7 @@ mod tests {
                 ("2", MediaKind::Video, "https://cdn.example/2/clip.mp4"),
             ]
         );
+        assert!(read.media.iter().all(|item| item.size == Some(1)));
     }
 
     fn embed(kind: &str, video: Option<&str>) -> Value {
@@ -616,6 +621,7 @@ mod tests {
     fn only_a_gif_embed_with_a_video_link_is_media() {
         for embed in [
             embed("gifv", None),
+            embed("gifv", Some("http://media.example/a.mp4")),
             embed("video", Some("https://www.youtube.com/embed/x")),
             embed("rich", Some("https://media.example/a.mp4")),
             json!({"video": {"url": "https://media.example/a.mp4"}}),
