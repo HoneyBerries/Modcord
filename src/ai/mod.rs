@@ -11,7 +11,7 @@ mod validate;
 use anyhow::Result;
 use chrono::{DateTime, Utc};
 use serenity::model::Permissions;
-use serenity::model::id::{AttachmentId, ChannelId, GuildId, MessageId, UserId};
+use serenity::model::id::{ChannelId, GuildId, MessageId, UserId};
 
 use crate::model::{Action, ActionType, GuildPreferences};
 
@@ -43,14 +43,24 @@ pub struct ChatMessage {
     pub sent_at: DateTime<Utc>,
     /// Mentions are already written out by name.
     pub content: String,
-    pub images: Vec<Image>,
+    pub media: Vec<Media>,
     pub reply_to: Option<Reply>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Image {
-    pub id: AttachmentId,
+pub struct Media {
+    /// What the model knows it by: the attachment's id for an upload, and one made from the message's
+    /// id for a linked GIF, which Discord gives none.
+    pub id: String,
     pub url: String,
+    pub kind: MediaKind,
+}
+
+/// How a file is sent to the model. A GIF counts as a video, which is the only way it is accepted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MediaKind {
+    Image,
+    Video,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -184,7 +194,7 @@ pub(crate) mod fixtures {
             author_name: format!("name-{author}"),
             sent_at: time(id.cast_signed()),
             content: format!("message {id}"),
-            images: Vec::new(),
+            media: Vec::new(),
             reply_to: None,
         }
     }

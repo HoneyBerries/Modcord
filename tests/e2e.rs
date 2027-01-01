@@ -120,6 +120,61 @@ async fn delete_removes_exactly_the_message_the_model_names() -> Result<()> {
 
 #[tokio::test]
 #[ignore = "needs Docker"]
+async fn gifs_reach_the_model_as_videos_even_when_the_embed_comes_late() -> Result<()> {
+    const LINK: &str = "https://tenor.com/view/wave-1";
+    const VIDEO: &str = "https://media.tenor.example/wave.mp4";
+    const UPLOAD: &str = "https://cdn.example/attachments/party.gif";
+
+    let harness = Harness::start_with_history(10).await?;
+    harness.save_preferences(&set_up_preferences(true)).await?;
+    harness
+        .model_answers(model_reply(json!([decision(ALICE, "null", "")])), None)
+        .await;
+
+    let sent = Utc::now();
+    let mut upload = discord::message(3_002, GENERAL, &alice(), "", sent);
+    upload["attachments"] = json!([{
+        "id": "7001", "filename": "party.gif", "size": 1, "width": 10, "height": 10,
+        "url": UPLOAD, "proxy_url": UPLOAD,
+    }]);
+    // The history has the embed that the gateway's copy of the link did not have yet.
+    let mut unfurled = discord::message(3_001, GENERAL, &alice(), LINK, sent);
+    unfurled["embeds"] = json!([{"type": "gifv", "url": LINK, "video": {"url": VIDEO}}]);
+    Mock::given(method("GET"))
+        .and(path_regex(format!(
+            "^/api/v10/channels/{GENERAL}/messages$"
+        )))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([upload, unfurled])))
+        .with_priority(1)
+        .mount(&harness.discord)
+        .await;
+
+    harness.say(3_001, GENERAL, &alice(), LINK);
+    harness.gateway.dispatch("MESSAGE_CREATE", upload.clone());
+    eventually("the model is asked", || async {
+        (harness.model_calls().await > 0).then_some(())
+    })
+    .await;
+
+    let request: Value = serde_json::from_str(&harness.model_inputs().await[0])?;
+    let parts = request["messages"][1]["content"]
+        .as_array()
+        .ok_or_else(|| anyhow::anyhow!("the request has no content parts"))?;
+    let video = |url: &str| json!({"type": "video_url", "video_url": {"url": url}});
+    let label = |text: &str| json!({"type": "text", "text": text});
+    // The two arrive as separate events, so either may be queued first.
+    assert_eq!(parts.len(), 6, "{parts:?}");
+    for pair in [
+        [label("Video 3001-1:"), video(VIDEO)],
+        [label("Video 7001:"), video(UPLOAD)],
+    ] {
+        assert!(parts[2..].chunks(2).any(|sent| sent == pair), "{parts:?}");
+    }
+    harness.shutdown().await
+}
+
+#[tokio::test]
+#[ignore = "needs Docker"]
 async fn a_timeout_lasts_the_requested_time() -> Result<()> {
     let harness = Harness::start().await?;
     harness.save_preferences(&set_up_preferences(true)).await?;

@@ -138,7 +138,7 @@ fn batch(guidelines: &str) -> Batch {
         author_name: author_name.into(),
         sent_at: now - TimeDelta::seconds(seconds_ago),
         content: content.into(),
-        images: Vec::new(),
+        media: Vec::new(),
         reply_to: None,
     };
     Batch {

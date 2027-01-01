@@ -23,7 +23,7 @@ use super::timed;
 use crate::ai::prompt::text_or;
 use crate::ai::{self, Batch, BatchChannel, BatchUser, ChatMessage};
 use crate::app::App;
-use crate::discord::content::{Names, chat_message, is_conversation};
+use crate::discord::content::{Names, add_missing_media, chat_message, is_conversation};
 
 /// How many lookups of one kind run at the same time.
 const LOOKUPS_IN_FLIGHT: usize = 8;
@@ -56,6 +56,9 @@ pub async fn build_batch(
     };
     let queue_duration = app.config.moderation.queue_duration;
     let max_age = app.config.moderation.history_context_max_age;
+    // Before the queued messages are dropped from the history.
+    let mut messages = messages.to_vec();
+    add_late_media(&mut messages, &history);
     history.retain(|message| {
         is_conversation(message)
             && !new_ids.contains(&message.id)
@@ -116,9 +119,19 @@ pub async fn build_batch(
         guild_name: server.name,
         channels,
         users,
-        messages: messages.to_vec(),
+        messages,
         history,
     })
+}
+
+/// Discord often adds a link's embed just after the message arrives, so the fetched copy of a queued
+/// message can show media that the queued one does not.
+fn add_late_media(messages: &mut [ChatMessage], fetched: &[Message]) {
+    for copy in fetched {
+        if let Some(message) = messages.iter_mut().find(|message| message.id == copy.id) {
+            add_missing_media(&mut message.media, copy);
+        }
+    }
 }
 
 async fn fetch_members(
@@ -270,7 +283,8 @@ fn distinct<T: Copy + Eq + Hash>(items: impl IntoIterator<Item = T>) -> Vec<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ai::fixtures::time;
+    use crate::ai::fixtures::{message, time};
+    use crate::ai::{Media, MediaKind};
 
     const QUEUE: Duration = Duration::from_secs(30);
     const MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
@@ -282,6 +296,39 @@ mod tests {
             "hoist": false, "managed": false, "mentionable": false, "permissions": "0",
         }))
         .unwrap()
+    }
+
+    /// A message as Discord returns it, with one linked GIF.
+    fn fetched_with_gif(id: u64) -> Message {
+        serde_json::from_value(serde_json::json!({
+            "id": id.to_string(), "channel_id": "30", "type": 0, "content": "edited since",
+            "author": {"id": "10", "username": "alice", "discriminator": "0", "avatar": null},
+            "timestamp": "2026-09-24T12:05:00Z", "edited_timestamp": null, "tts": false,
+            "mention_everyone": false, "mentions": [], "mention_roles": [], "attachments": [],
+            "pinned": false,
+            "embeds": [{"type": "gifv", "video": {"url": format!("https://media.example/{id}.mp4")}}],
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn a_late_embed_adds_media_and_changes_nothing_else() {
+        let mut queued = vec![message(101, 30, 10), message(102, 30, 10)];
+        let fetched = [fetched_with_gif(101), fetched_with_gif(99)];
+
+        add_late_media(&mut queued, &fetched);
+
+        let mut expected = message(101, 30, 10);
+        expected.media = vec![Media {
+            id: "101-1".into(),
+            url: "https://media.example/101.mp4".into(),
+            kind: MediaKind::Video,
+        }];
+        assert_eq!(queued, [expected, message(102, 30, 10)]);
+
+        let merged = queued.clone();
+        add_late_media(&mut queued, &fetched);
+        assert_eq!(queued, merged, "nothing is added twice");
     }
 
     #[test]

@@ -9,13 +9,14 @@ use serenity::model::channel::{
     Attachment, Embed, Message, MessageFlags, MessageReferenceKind, MessageType,
 };
 use serenity::model::guild::Guild;
-use serenity::model::id::{ChannelId, GuildId, RoleId, UserId};
+use serenity::model::id::{ChannelId, GuildId, MessageId, RoleId, UserId};
 use serenity::model::user::User;
 
-use crate::ai::{ChatMessage, Image, RepliedTo, Reply};
+use crate::ai::{ChatMessage, Media, MediaKind, RepliedTo, Reply};
 
 const REPLY_PREVIEW_CHARS: usize = 200;
-const IMAGE_EXTENSIONS: [&str; 8] = ["jpg", "jpeg", "png", "gif", "webp", "tiff", "svg", "apng"];
+const IMAGE_EXTENSIONS: [&str; 7] = ["jpg", "jpeg", "png", "webp", "tiff", "svg", "apng"];
+const VIDEO_EXTENSIONS: [&str; 5] = ["gif", "mp4", "mov", "webm", "m4v"];
 
 static MARKUP: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
@@ -123,17 +124,68 @@ pub fn chat_message(message: &Message, names: &impl Names) -> ChatMessage {
         author_name: author_name(message, names),
         sent_at: *message.timestamp,
         content: content(message, names),
-        images: message
-            .attachments
-            .iter()
-            .filter(|attachment| is_image(attachment))
-            .map(|attachment| Image {
-                id: attachment.id,
-                url: attachment.url.clone(),
-            })
-            .collect(),
+        media: media(message),
         reply_to: reply(message, names),
     }
+}
+
+/// The message's uploads, then its linked GIFs.
+fn media(message: &Message) -> Vec<Media> {
+    let mut media = uploads(message).collect();
+    for url in gif_urls(message) {
+        add_gif(&mut media, message.id, url);
+    }
+    media
+}
+
+/// Adds to `media` what `message` shows and the list lacks. Uploads are told apart by id, because the
+/// links to them are signed anew on every fetch, and GIFs by link, because their ids only count them.
+pub fn add_missing_media(media: &mut Vec<Media>, message: &Message) {
+    for upload in uploads(message) {
+        if !media.iter().any(|known| known.id == upload.id) {
+            media.push(upload);
+        }
+    }
+    for url in gif_urls(message) {
+        if !media.iter().any(|known| known.url == url) {
+            add_gif(media, message.id, url);
+        }
+    }
+}
+
+fn uploads(message: &Message) -> impl Iterator<Item = Media> {
+    message.attachments.iter().filter_map(|attachment| {
+        Some(Media {
+            id: attachment.id.to_string(),
+            url: attachment.url.clone(),
+            kind: upload_kind(attachment)?,
+        })
+    })
+}
+
+/// The video files behind linked GIFs (Tenor, Giphy). Other embeds' videos, such as YouTube's, are
+/// player pages rather than files.
+fn gif_urls(message: &Message) -> impl Iterator<Item = &str> {
+    message
+        .embeds
+        .iter()
+        .filter(|embed| embed.kind.as_deref() == Some("gifv"))
+        .filter_map(|embed| Some(embed.video.as_ref()?.url.as_str()))
+}
+
+/// Gives the GIF the first number that no other item of the message has.
+fn add_gif(media: &mut Vec<Media>, message: MessageId, url: &str) {
+    let mut number = 1;
+    let mut id = format!("{message}-{number}");
+    while media.iter().any(|known| known.id == id) {
+        number += 1;
+        id = format!("{message}-{number}");
+    }
+    media.push(Media {
+        id,
+        url: url.to_owned(),
+        kind: MediaKind::Video,
+    });
 }
 
 /// The message's own text comes first. Embeds follow it rather than replacing it, so that a link
@@ -229,17 +281,20 @@ fn flatten(embeds: &[Embed]) -> String {
     text.trim_matches(|c| c <= ' ').to_owned()
 }
 
-fn is_image(attachment: &Attachment) -> bool {
+fn upload_kind(attachment: &Attachment) -> Option<MediaKind> {
     // Discord only reports dimensions for files it could read as media.
-    attachment.width.is_some()
-        && attachment
-            .filename
-            .rsplit_once('.')
-            .is_some_and(|(_, extension)| {
-                IMAGE_EXTENSIONS
-                    .iter()
-                    .any(|known| known.eq_ignore_ascii_case(extension))
-            })
+    attachment.width?;
+    let (_, extension) = attachment.filename.rsplit_once('.')?;
+    let is_one_of = |known: &[&str]| {
+        known
+            .iter()
+            .any(|known| known.eq_ignore_ascii_case(extension))
+    };
+    if is_one_of(&VIDEO_EXTENSIONS) {
+        Some(MediaKind::Video)
+    } else {
+        is_one_of(&IMAGE_EXTENSIONS).then_some(MediaKind::Image)
+    }
 }
 
 fn reply(message: &Message, names: &impl Names) -> Option<Reply> {
@@ -276,7 +331,7 @@ mod tests {
     use serde_json::{Value, json};
     use serenity::model::channel::GuildChannel;
     use serenity::model::guild::{Member, Role};
-    use serenity::model::id::{AttachmentId, MessageId};
+    use serenity::model::id::MessageId;
 
     use super::*;
 
@@ -350,7 +405,7 @@ mod tests {
         assert_eq!(read.author_id, UserId::new(5));
         assert_eq!(read.sent_at.to_rfc3339(), "2026-09-24T12:05:00.250+00:00");
         assert_eq!(read.content, "hello");
-        assert!(read.images.is_empty() && read.reply_to.is_none());
+        assert!(read.media.is_empty() && read.reply_to.is_none());
     }
 
     #[test]
@@ -468,18 +523,135 @@ mod tests {
         })
     }
 
+    /// Each item as its id, kind and link.
+    fn listed(media: &[Media]) -> Vec<(&str, MediaKind, &str)> {
+        media
+            .iter()
+            .map(|item| (item.id.as_str(), item.kind, item.url.as_str()))
+            .collect()
+    }
+
+    fn kind_of(filename: &str, width: Option<u32>) -> Option<MediaKind> {
+        let read = read(json!({"attachments": [attachment(1, filename, width)]}));
+        read.media.first().map(|item| item.kind)
+    }
+
     #[test]
-    fn only_images_are_attached() {
+    fn uploads_are_sorted_into_images_and_videos_by_extension_in_any_case() {
+        for (extensions, kind) in [
+            (&IMAGE_EXTENSIONS[..], MediaKind::Image),
+            (&VIDEO_EXTENSIONS[..], MediaKind::Video),
+        ] {
+            for extension in extensions {
+                for extension in [(*extension).to_owned(), extension.to_uppercase()] {
+                    let filename = format!("a.b.{extension}");
+                    assert_eq!(kind_of(&filename, Some(10)), Some(kind), "{filename}");
+                }
+            }
+        }
+        for filename in ["setup.exe", "sound.mp3", "png", "gif", "clip.mp4.zip"] {
+            assert_eq!(kind_of(filename, Some(10)), None, "{filename}");
+        }
+    }
+
+    #[test]
+    fn gifs_mov_webm_and_m4v_are_videos() {
+        for filename in ["a.gif", "a.mp4", "a.mov", "a.webm", "a.m4v"] {
+            assert_eq!(kind_of(filename, Some(10)), Some(MediaKind::Video));
+        }
+    }
+
+    #[test]
+    fn an_upload_without_dimensions_is_left_out() {
+        for filename in ["unreadable.png", "unreadable.mp4", "unreadable.gif"] {
+            assert_eq!(kind_of(filename, None), None, "{filename}");
+        }
+    }
+
+    #[test]
+    fn uploads_keep_their_id_and_link() {
         let read = read(json!({"attachments": [
             attachment(1, "photo.JPG", Some(10)),
             attachment(2, "clip.mp4", Some(10)),
-            attachment(3, "unreadable.png", None),
-            attachment(4, "png", Some(10)),
-            attachment(5, "a.b.webp", Some(10)),
         ]}));
-        let images: Vec<_> = read.images.iter().map(|image| image.id).collect();
-        assert_eq!(images, [AttachmentId::new(1), AttachmentId::new(5)]);
-        assert_eq!(read.images[0].url, "https://cdn.example/1/photo.JPG");
+        assert_eq!(
+            listed(&read.media),
+            [
+                ("1", MediaKind::Image, "https://cdn.example/1/photo.JPG"),
+                ("2", MediaKind::Video, "https://cdn.example/2/clip.mp4"),
+            ]
+        );
+    }
+
+    fn embed(kind: &str, video: Option<&str>) -> Value {
+        let mut embed = json!({"type": kind, "url": "https://tenor.com/view/1"});
+        if let Some(url) = video {
+            embed["video"] = json!({"url": url, "width": 10, "height": 10});
+        }
+        embed
+    }
+
+    #[test]
+    fn linked_gifs_are_videos_numbered_within_the_message() {
+        let read = read(json!({
+            "attachments": [attachment(1, "photo.png", Some(10))],
+            "embeds": [
+                embed("gifv", Some("https://media.example/a.mp4")),
+                embed("video", Some("https://www.youtube.com/embed/x")),
+                embed("gifv", None),
+                embed("gifv", Some("https://media.example/b.mp4")),
+            ],
+        }));
+        assert_eq!(
+            listed(&read.media),
+            [
+                ("1", MediaKind::Image, "https://cdn.example/1/photo.png"),
+                ("100-1", MediaKind::Video, "https://media.example/a.mp4"),
+                ("100-2", MediaKind::Video, "https://media.example/b.mp4"),
+            ]
+        );
+    }
+
+    #[test]
+    fn only_a_gif_embed_with_a_video_link_is_media() {
+        for embed in [
+            embed("gifv", None),
+            embed("video", Some("https://www.youtube.com/embed/x")),
+            embed("rich", Some("https://media.example/a.mp4")),
+            json!({"video": {"url": "https://media.example/a.mp4"}}),
+        ] {
+            assert!(read(json!({"embeds": [embed]})).media.is_empty(), "{embed}");
+        }
+    }
+
+    #[test]
+    fn missing_media_is_added_once_and_without_clashing_ids() {
+        let late = embed("gifv", Some("https://media.example/a.mp4"));
+        let known = embed("gifv", Some("https://media.example/b.mp4"));
+        let mut media = read(json!({
+            "attachments": [attachment(1, "photo.png", Some(10))],
+            "embeds": [known],
+        }))
+        .media;
+        let mut upload = attachment(1, "photo.png", Some(10));
+        upload["url"] = json!("https://cdn.example/1/photo.png?signed=again");
+        let fetched = message(json!({
+            "attachments": [upload, attachment(2, "clip.mp4", Some(10))],
+            "embeds": [late, known],
+        }));
+
+        add_missing_media(&mut media, &fetched);
+        add_missing_media(&mut media, &fetched);
+
+        assert_eq!(
+            listed(&media),
+            [
+                ("1", MediaKind::Image, "https://cdn.example/1/photo.png"),
+                ("100-1", MediaKind::Video, "https://media.example/b.mp4"),
+                ("2", MediaKind::Video, "https://cdn.example/2/clip.mp4"),
+                ("100-2", MediaKind::Video, "https://media.example/a.mp4"),
+            ]
+        );
     }
 
     fn reply_to(referenced: Value) -> Value {

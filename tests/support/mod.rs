@@ -89,6 +89,16 @@ impl Harness {
     /// As `start`, and with `run_test` set as `--runtest` sets it: the bot registers its commands and
     /// then does nothing else.
     pub async fn start_with(run_test: bool) -> Result<Self> {
+        Self::launch(run_test, 0).await
+    }
+
+    /// As `start`, and with up to `messages` of each channel's history read for every batch. The test
+    /// has to answer for that history itself.
+    pub async fn start_with_history(messages: usize) -> Result<Self> {
+        Self::launch(false, messages).await
+    }
+
+    async fn launch(run_test: bool, history: usize) -> Result<Self> {
         // Output is shown only for failing tests, and RUST_LOG turns it on for all of them.
         let _ = tracing_subscriber::fmt()
             .with_test_writer()
@@ -116,7 +126,7 @@ impl Harness {
             ("rules_cache_refresh", "3600".to_owned()),
             ("channel_guidelines_cache_refresh", "3600".to_owned()),
             ("queue_duration", "0.5".to_owned()),
-            ("num_history_context_messages", "0".to_owned()),
+            ("num_history_context_messages", history.to_string()),
             ("base_url", format!("\"{}/v1\"", llm.uri())),
             ("model_name", "\"test-model\"".to_owned()),
             ("api_request_timeout", "10".to_owned()),
