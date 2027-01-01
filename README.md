@@ -247,6 +247,8 @@ sudo rc-service modcord start
 ```
 
 The Java bot never creates `logs/ready`, so check its log instead of the ready file after a start.
+Nothing restarts the Java bot if it crashes under this service script: use
+`sudo rc-service modcord restart`.
 
 ### Restarting the service by hand
 
@@ -272,14 +274,16 @@ sudo rc-service modcord start
 If the bot does not exit after a minute, look at `/var/log/modcord.err` and `~/Modcord/logs/` before
 killing anything.
 
-After `/shutdown` the bot and its launcher have exited, but OpenRC still records the service as
-started, so `start` alone does nothing. Use the steps above: stop, wait, `zap`, `start`.
+The service script is [`openrc/modcord`](openrc/modcord). It uses start-stop-daemon, so `/shutdown`
+keeps the bot down until the next `restart` or reboot. Install it on a new server with:
 
-Check which supervisor the service uses with `ps -o args | grep supervise-daemon`. Under
-supervise-daemon, OpenRC restarts the launcher after it exits with status 0 (by default up to five
-times in 30 minutes), so `/shutdown` does not keep the bot down. To make `/shutdown` stop the bot,
-the service must run under start-stop-daemon: remove `supervisor="supervise-daemon"` from
-`/etc/init.d/modcord` and use `command_background="yes"` with `pidfile` instead.
+```bash
+sudo install -m 755 openrc/modcord /etc/init.d/modcord
+sudo rc-update add modcord default
+```
+
+After `/shutdown`, `status` reports `crashed` and `start` does nothing. Use
+`sudo rc-service modcord restart`.
 
 **With Docker.** Check out the Java tag and rebuild from it:
 
