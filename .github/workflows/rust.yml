@@ -40,6 +40,26 @@ jobs:
       - name: Test
         run: cargo test --locked -- --include-ignored
 
+  # Releases ship macOS and Windows binaries, so a change that breaks either shows up here and not
+  # during a release. These runners have no Docker, so the tests that need it are left to `checks`.
+  other-systems:
+    if: ${{ !inputs.checks_only }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Test
+        run: cargo test --locked
+
   live-llm:
     # Not on pull_request: a branch with a pull request would pay for the same commit twice
     if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && !inputs.checks_only

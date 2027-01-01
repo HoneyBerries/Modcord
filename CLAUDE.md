@@ -150,7 +150,7 @@ Each job skips its run with a warning if the database does not answer a ping.
   request; `live-llm` and `discord-smoke` on pushes and manual runs only. `workflow_call` with
   `checks_only` lets `release.yml` run just the checks.
 - `.github/workflows/release.yml`: runs on pushes to `main`. The version is `version` in `Cargo.toml`. A new
-  version gets a release with static musl binaries, a Docker image, and a deploy to the VM. A manual run with
+  version gets a release with static musl Linux binaries, macOS and Windows binaries, a Docker image, and a deploy to the VM. A manual run with
   a `version` input deploys that existing release and publishes nothing.
 - `.github/workflows/docker.yml`: builds the multi-architecture image; it publishes only when `release.yml`
   calls it with `publish: true`.

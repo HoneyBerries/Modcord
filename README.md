@@ -149,6 +149,8 @@ opt-in).
 
 `.github/workflows/rust.yml` runs these jobs:
 
+- `other-systems` (every push and pull request): builds and runs the unit tests on macOS and
+  Windows.
 - `checks` (every push, pull request and release): `cargo fmt --check`, clippy, and
   `cargo test --locked -- --include-ignored`.
 - `live-llm` (pushes and manual runs): asks the real model. It fails if `OPENAI_API_KEY` is not set.
@@ -163,9 +165,14 @@ model or Discord.
 
 The version is the `version` field in `Cargo.toml`.
 
-- A push to `main` with a new version creates the release `v<version>`. It builds static Linux
-  binaries for x86_64 and aarch64 (musl), attaches them with checksums, and pushes the Docker
-  image `honeyberries/modcord` (the version tag and `latest`, for amd64 and arm64).
+- A push to `main` with a new version creates the release `v<version>`. It attaches binaries with
+  checksums and pushes the Docker image `honeyberries/modcord` (the version tag and `latest`, for
+  amd64 and arm64). The binaries are:
+  - Linux, static (musl): `x86_64` and `aarch64`
+  - macOS: `macos-aarch64` (Apple silicon) and `macos-x86_64` (Intel)
+  - Windows: `windows-x86_64.exe`
+- The macOS and Windows binaries are not code-signed, so both systems warn before running a
+  downloaded one. Run a binary from the folder that holds `.env`.
 - Each release is deployed to the production VM. The binary for the VM's architecture is
   uploaded and the `modcord` service is restarted. The deploy fails if the service does not
   come up.

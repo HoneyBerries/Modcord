@@ -10,7 +10,6 @@ use modcord::db::Db;
 use modcord::discord::client;
 use modcord::logging;
 use serenity::http::HttpBuilder;
-use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::oneshot;
 use tokio::time::{sleep, timeout};
 use tokio_util::sync::CancellationToken;
@@ -77,24 +76,47 @@ async fn wait_until_ready(ready: oneshot::Receiver<()>) -> Result<()> {
     }
 }
 
-/// Asks the bot to shut down on SIGINT or SIGTERM. Runs detached, so a failure to listen is logged here.
+/// Cancels `shutdown` on Ctrl+C, or when the system asks the bot to stop.
 async fn stop_on_signal(shutdown: CancellationToken) {
-    let mut terminate = match signal(SignalKind::terminate()) {
-        Ok(terminate) => terminate,
-        Err(error) => {
-            tracing::error!("could not listen for SIGTERM, so it cannot stop the bot: {error}");
-            return;
-        }
-    };
     tokio::select! {
         result = tokio::signal::ctrl_c() => match result {
-            Ok(()) => info!("Received SIGINT (Ctrl+C), initiating shutdown"),
+            Ok(()) => info!("Received Ctrl+C, initiating shutdown"),
             Err(error) => {
-                tracing::error!("could not listen for SIGINT, so it cannot stop the bot: {error}");
+                tracing::error!("could not listen for Ctrl+C, so it cannot stop the bot: {error}");
                 return;
             }
         },
-        _ = terminate.recv() => info!("Received SIGTERM, initiating shutdown"),
+        () = asked_to_stop() => info!("Asked to stop, initiating shutdown"),
     }
     shutdown.cancel();
+}
+
+/// Resolves on SIGTERM, which is how Linux and macOS ask a program to stop.
+#[cfg(unix)]
+async fn asked_to_stop() {
+    use tokio::signal::unix::{SignalKind, signal};
+    match signal(SignalKind::terminate()) {
+        Ok(mut terminate) => {
+            terminate.recv().await;
+        }
+        Err(error) => {
+            tracing::error!("could not listen for SIGTERM, so it cannot stop the bot: {error}");
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
+/// Resolves when the console window is closed. Windows has no SIGTERM.
+#[cfg(windows)]
+async fn asked_to_stop() {
+    use tokio::signal::windows::ctrl_close;
+    match ctrl_close() {
+        Ok(mut close) => {
+            close.recv().await;
+        }
+        Err(error) => {
+            tracing::error!("could not listen for the window closing: {error}");
+            std::future::pending::<()>().await;
+        }
+    }
 }
