@@ -5,6 +5,7 @@ mod appeal;
 mod general;
 mod moderation;
 mod settings;
+mod shared;
 
 use std::sync::Arc;
 
