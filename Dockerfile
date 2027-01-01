@@ -3,7 +3,7 @@
 # ---- Build stage: compile the binary for the target architecture ----
 # The compiler runs on the builder's own architecture and cross-compiles for the target, which is
 # much faster than emulating the compiler under QEMU.
-FROM --platform=$BUILDPLATFORM rust:1-bookworm AS build
+FROM --platform=$BUILDPLATFORM rust:1-trixie AS build
 ARG TARGETARCH
 RUN apt-get update \
     && apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu libc6-dev-arm64-cross \
@@ -32,7 +32,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=private \
     && cp "target/$(cat /target-triple)/release/modcord" /modcord
 
 # ---- Runtime stage: slim Debian, CA certificates for the LLM and Discord, non-root ----
-FROM debian:bookworm-slim
+FROM debian:trixie-slim
 # The LLM client verifies TLS against the system certificate store.
 # The uid/gid are pinned to the ones the Java image (Alpine adduser -S) used, 100:101, so the
 # config and logs named volumes of an existing install stay writable after the switch.
