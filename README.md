@@ -178,20 +178,42 @@ The version is the `version` field in `Cargo.toml`.
   Linux release and the deploy intact; rerun the failed job to add them.
 - The macOS and Windows binaries are not code-signed, so both systems warn before running a
   downloaded one. Run a binary from the folder that holds `.env`.
-- Each release is deployed to the production VM. The binary for the VM's architecture is
-  uploaded and the `modcord` service is restarted. The deploy does not trust the process alone:
-  the bot creates `logs/ready` once it has connected and registered its commands. The deploy
-  waits up to 90 s for that file, then checks the process is still alive a few seconds later.
-- If the health check fails, the deploy rolls back automatically: it stops the new bot, restores
-  the previous launcher (`run.sh`) and binary (`modcord.previous`), starts them again and exits
-  with an error. The log says whether the rollback worked.
-- The service's `run.sh` restarts the bot if it exits on its own, waiting 10 s and then
-  doubling the wait up to 600 s. The wait starts again after a run of more than 10 minutes.
+- Each release is deployed to the production VM. The deploy uploads the binary for the VM's
+  architecture and a deploy script (`deploy.sh`) to `~/Modcord`, then runs the script there. The
+  script stops the old bot, starts the `modcord` service and waits up to 90 s for `logs/ready`.
+  The bot creates that file once it has connected and registered its commands. The deploy then
+  checks that the process is still alive a few seconds later.
+- The script does everything that can fail (copies, and writing the new launcher) while the old
+  bot still runs. Once the bot is stopped it only renames files, so a full disk cannot leave the
+  bot down. If the script is interrupted while the bot is stopped, it starts the service again.
+- Modcord's processes are found by name and by their working directory under `~/Modcord`. Other
+  processes on the VM, such as a `run.sh` elsewhere, are left alone. If the old bot does not exit
+  within 90 s it is killed. If it still runs, nothing is replaced.
+- If the health check fails, the deploy rolls back automatically: it stops the new bot, moves the
+  previous launcher (`run.sh.previous`) and binary (`modcord.previous`) back into place, starts
+  them and exits with an error. The log says whether the rollback worked.
+- The service's `run.sh` restarts the bot if it exits with an error, waiting 10 s and then
+  doubling the wait up to 600 s. The wait starts again after a run of more than 10 minutes. If the
+  bot exits with status 0 (after `/shutdown`), `run.sh` exits too.
 - Nothing is deployed unless the version is new, except for a manual run.
+- Two runs never release or deploy at the same time. GitHub keeps one waiting job per group, so a
+  run that queues while another waits cancels it. A waiting manual deploy can therefore be
+  cancelled by a newer push; run it again once the other run has finished.
 - Deploy an existing release by hand: run the `Create Release` workflow with the `version`
   input (for example `4.0.0`, without the `v`). A manual run with a version does not create a
   release. The workflow cannot deploy a Java release (3.x): those releases have only the Java
   jar, so use the manual rollback below instead.
+
+**One-time setup on the VM.** Run this once, so that `sudo rc-service modcord stop` waits for the bot
+to exit (TERM, then 30 s, then KILL):
+
+```bash
+echo 'retry="TERM/30/KILL/5"' | sudo tee -a /etc/conf.d/modcord
+```
+
+Without it OpenRC gives up after about 5 s. With start-stop-daemon the stop then reports a
+failure while the bot still runs, so a manual restart is unsafe and the deploy starts the old
+service again instead of replacing the bot.
 
 `.github/workflows/docker.yml` builds the Docker image. It also runs on every push, but only
 builds there.
@@ -206,20 +228,54 @@ Rolling back to Java is a manual step. The release workflow cannot redeploy a Ja
 (3.x), and its automatic rollback only returns to the previous Rust version.
 
 **On the VM.** The first Rust deploy keeps the Java launcher as `~/Modcord/run.sh.java`, and the
-Java jar is left at `~/Modcord/Modcord.jar`. To go back:
+Java jar is left at `~/Modcord/Modcord.jar`. To go back, use the steps in
+[Restarting the service by hand](#restarting-the-service-by-hand) and put the Java launcher in
+place of `run.sh`:
 
 ```bash
 ssh ModcordVPS
 cd ~/Modcord
 sudo rc-service modcord stop
-# If the bot is still running after stop (OpenRC gives up after about 5 s), wait until it exits
-pgrep -f '(^|/)modcord( |$)|Modcord\.jar|run\.sh' || echo stopped
+# wait for the exit, then:
+sudo rc-service modcord zap
 cp run.sh.java run.sh
 sudo rc-service modcord start
 ```
 
-The Java launcher does not restart the bot, and the Java bot never creates `logs/ready`, so
-check its log instead of the ready file after a start.
+The Java bot never creates `logs/ready`, so check its log instead of the ready file after a start.
+
+### Restarting the service by hand
+
+Use these steps after a manual stop, after `/shutdown`, or before a manual start. Never run `zap`
+while Modcord still runs: `zap` only clears OpenRC's record of the service.
+
+```bash
+ssh ModcordVPS
+cd ~/Modcord
+sudo rc-service modcord stop
+# Wait until no Modcord process is left. Stop can return before the bot has exited.
+modcord_running() {
+  for pid in $(sudo pgrep -f 'modcord|Modcord\.jar|run\.sh' 2>/dev/null); do
+    [ "$(sudo readlink /proc/$pid/cwd)" = "$HOME/Modcord" ] && return 0
+  done
+  return 1
+}
+while modcord_running; do sleep 1; done
+sudo rc-service modcord zap
+sudo rc-service modcord start
+```
+
+If the bot does not exit after a minute, look at `/var/log/modcord.err` and `~/Modcord/logs/` before
+killing anything.
+
+After `/shutdown` the bot and its launcher have exited, but OpenRC still records the service as
+started, so `start` alone does nothing. Use the steps above: stop, wait, `zap`, `start`.
+
+Check which supervisor the service uses with `ps -o args | grep supervise-daemon`. Under
+supervise-daemon, OpenRC restarts the launcher after it exits with status 0 (by default up to five
+times in 30 minutes), so `/shutdown` does not keep the bot down. To make `/shutdown` stop the bot,
+the service must run under start-stop-daemon: remove `supervisor="supervise-daemon"` from
+`/etc/init.d/modcord` and use `command_background="yes"` with `pidfile` instead.
 
 **With Docker.** Check out the Java tag and rebuild from it:
 

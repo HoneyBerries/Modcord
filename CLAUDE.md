@@ -154,7 +154,9 @@ Each job skips its run with a warning if the database does not answer a ping.
   version gets a release with the static musl Linux binaries and their checksums, then a Docker image and a deploy
   to the VM. The macOS and Windows binaries are built after the release and uploaded to it, so they cannot block the
   Linux release or deploy. A manual run with a `version` input deploys that existing release and publishes nothing.
-  Only one run releases or deploys at a time (`concurrency`, not cancelled).
+  The `release` and `deploy` jobs share one `concurrency` group (not cancelled). GitHub keeps only one waiting job per
+  group, so a job that queues while another waits cancels it: a waiting manual deploy can be cancelled by a newer push.
+  The deploy job runs on `!cancelled()`, not `always()`.
 - The release workflow cannot redeploy a Java version (3.x): those releases have only the Java jar. Roll back to
   Java by hand (see README, "Rolling back to the Java release").
 - `.github/workflows/docker.yml`: builds the multi-architecture image; it publishes only when `release.yml`
@@ -168,20 +170,30 @@ Bump `version` in `Cargo.toml` to ship. Pushes without a bump publish and deploy
   sudo). The service is `modcord`: `sudo rc-service modcord start|stop|status`. OpenRC starts `~/Modcord/run.sh`,
   which changes to the bot's directory and runs `./modcord` in a restart loop (see the deploy notes below). Whether
   OpenRC uses start-stop-daemon or supervise-daemon is not recorded here; the deploy works with either.
-- Files in `~/Modcord`: `modcord` (the current Rust binary), `modcord.previous` (the binary before the last
-  deploy), `run.sh` and `run.sh.java` (the Java launcher, kept for rollback), `Modcord.jar` (the Java jar, kept
-  for rollback), `config/app_config.yml`, `.env`, `logs/latest.log`. It is not a git checkout.
+- Files in `~/Modcord`: `modcord` (the current Rust binary), `modcord.previous` and `run.sh.previous` (the binary
+  and launcher before the last deploy, used by a rollback), `run.sh` and `run.sh.java` (the Java launcher, kept
+  once for rollback), `Modcord.jar` (the Java jar, kept for rollback), `deploy.sh` (the last deploy script),
+  `config/app_config.yml`, `.env`, `logs/latest.log`. It is not a git checkout.
 - stderr goes to `/var/log/modcord.err`.
-- Deploys come only from `release.yml`. The deploy picks the binary that matches the VM's architecture
-  (`uname -m`), uploads it, stops the old bot and waits until no process is left (SIGKILL after 90 s), keeps the
-  old binary and launcher, rewrites `run.sh`, and starts the service. It then waits up to 90 s for the bot to
-  create `logs/ready` and checks it is still alive 5 s later. If that fails it stops the new bot, restores the
-  previous `run.sh` and binary, starts them, and exits 1. The remote script runs under the VM's `sh` (busybox), so
-  it must stay POSIX. Its tests are not in the repository: the deploy was checked by hand with fake `rc-service`
-  and bot binaries in an Alpine container.
-- The generated `run.sh` is a POSIX sh supervisor: it runs `./modcord`, forwards TERM and INT, and restarts the bot
-  after a delay (10 s, doubling to 600 s; back to 10 s after a run over 10 minutes). Do not write the word "java" in
-  it, because the deploy uses that word to recognise the Java launcher.
+- Deploys come only from `release.yml`. The workflow copies `deploy.sh` (embedded in `release.yml`) to `~/Modcord`
+  and runs it over SSH, so a dropped connection cannot cut it off. The script picks up the binary that the workflow
+  uploaded, then does all copies and writes the new launcher while the old bot runs. Then it stops the old bot: it
+  asks OpenRC to stop, sends TERM to any Modcord process and KILLs after 90 s. Modcord processes are those whose name
+  matches and whose working directory (or command line) is under `~/Modcord`; `sudo` is used so a root service is
+  found. Only after the stop are there renames: `modcord.new` to `modcord`, `run.sh.new` to `run.sh`. It then starts
+  the service and waits up to 90 s for `logs/ready` and checks the bot is still alive 5 s later. On failure it stops
+  the new bot, moves `run.sh.previous` and `modcord.previous` back, starts them and exits 1. If the script dies while
+  the bot is stopped, an EXIT trap starts the service. SIGHUP and SIGPIPE are ignored. The script runs under the VM's
+  `sh` (busybox), so it must stay POSIX.
+- The deploy script was tested in Alpine 3.20 containers with real OpenRC 0.54, under both start-stop-daemon and
+  supervise-daemon, with a root-owned service too. The fake bot and fake java are not in the repository.
+- The generated `run.sh` is a POSIX sh launcher: it runs `./modcord`, forwards TERM and INT, and restarts the bot
+  after an error exit (10 s, doubling to 600 s; back to 10 s after a run over 10 minutes). If the bot exits with
+  status 0 (`/shutdown`), the launcher exits too. Do not write the word "java" in it: the deploy uses that word to
+  recognise the Java launcher.
+- Under supervise-daemon, OpenRC restarts the launcher after a clean exit (by default up to five times in 30 minutes),
+  so `/shutdown` does not stop the bot there. The VM's init script should use start-stop-daemon (see README,
+  "Restarting the service by hand"). A manual stop needs `retry="TERM/30/KILL/5"` in `/etc/conf.d/modcord` (README).
 - The VM's `config/` is separate from the repository. Apply a config change there by hand, after a backup.
 - The production database is Azure PostgreSQL. Its password is only in the VM's `.env`. `psql` is installed
   on the VM. Query it read-only.

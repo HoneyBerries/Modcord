@@ -18,6 +18,8 @@ services:
   modcord:
     build: .
     restart: unless-stopped
+    # Time for the bot to finish on `docker compose stop` before it is killed
+    stop_grace_period: 30s
     depends_on:
       postgres:
         condition: service_healthy
