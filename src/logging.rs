@@ -64,9 +64,12 @@ fn filter(env: &Env) -> Result<EnvFilter> {
         .get("LOG_LEVEL")
         .map_or(Ok(LevelFilter::INFO), |level| level.trim().parse())
         .context("LOG_LEVEL must be one of ERROR, WARN, INFO, DEBUG or TRACE")?;
-    // PostgreSQL reports "already exists, skipping" as a notice on every start.
+    // PostgreSQL reports "already exists, skipping" as a notice on every start. The OpenAI client
+    // logs a reply it cannot parse in full, and the bot reports that itself with a short excerpt.
     EnvFilter::builder()
-        .parse(format!("info,sqlx::postgres::notice=warn,modcord={level}"))
+        .parse(format!(
+            "info,sqlx::postgres::notice=warn,async_openai::error=off,modcord={level}"
+        ))
         .context("invalid LOG_LEVEL")
 }
 
@@ -94,11 +97,21 @@ mod tests {
     fn log_level_applies_to_the_bot_only() {
         assert_eq!(
             directives(&filter_for(&[]).unwrap()),
-            ["info", "modcord=info", "sqlx::postgres::notice=warn"]
+            [
+                "async_openai::error=off",
+                "info",
+                "modcord=info",
+                "sqlx::postgres::notice=warn"
+            ]
         );
         assert_eq!(
             directives(&filter_for(&[("LOG_LEVEL", "DEBUG")]).unwrap()),
-            ["info", "modcord=debug", "sqlx::postgres::notice=warn"]
+            [
+                "async_openai::error=off",
+                "info",
+                "modcord=debug",
+                "sqlx::postgres::notice=warn"
+            ]
         );
     }
 

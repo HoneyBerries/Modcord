@@ -40,6 +40,7 @@ impl Llm {
         HeaderValue::from_str(api_key)
             .context("OPENAI_API_KEY contains characters that cannot be sent, such as a newline")?;
         let http = reqwest::Client::builder()
+            .user_agent(concat!("modcord/", env!("CARGO_PKG_VERSION")))
             .timeout(config.request_timeout)
             .build()
             .context("could not set up the HTTP client for the model")?;
@@ -115,12 +116,17 @@ impl Llm {
             body["reasoning"] = json!({"effort": effort});
         }
         // Read as plain JSON: compatible providers leave out fields the SDK's type requires.
-        let reply: Value = self
-            .client
-            .responses()
-            .create_byot(body)
-            .await
-            .context("the request to the model failed")?;
+        let reply: Value = match self.client.responses().create_byot(body).await {
+            Ok(reply) => reply,
+            // The SDK's message quotes the whole body, which may be a long page of text.
+            Err(OpenAIError::JSONDeserialize(error, body)) => {
+                bail!(
+                    "the model's reply is not JSON ({error}): {}",
+                    excerpt(&body)
+                )
+            }
+            Err(error) => return Err(error).context("the request to the model failed"),
+        };
         output_text(&reply)
     }
 }
@@ -191,7 +197,7 @@ fn output_text(reply: &Value) -> Result<String> {
             text.push_str(part["text"].as_str().unwrap_or_default());
         }
     }
-    ensure!(!text.is_empty(), "the model returned no text");
+    ensure!(!text.trim().is_empty(), "the model returned no text");
     Ok(text)
 }
 
@@ -277,6 +283,10 @@ mod tests {
         assert_eq!(request.url.path(), "/v1/responses");
         assert_eq!(request.headers["authorization"], "Bearer sk-test");
         assert_eq!(request.headers["content-type"], "application/json");
+        assert_eq!(
+            request.headers["user-agent"],
+            concat!("modcord/", env!("CARGO_PKG_VERSION"))
+        );
         for absent in ["openai-organization", "openai-project"] {
             assert!(!request.headers.contains_key(absent), "{absent}");
         }
@@ -376,6 +386,7 @@ mod tests {
             ),
             (completed(json!([])), "no text"),
             (completed(json!([message(json!([text("")]))])), "no text"),
+            (completed(json!([message(json!([text(" \n")]))])), "no text"),
             (json!({}), "no text"),
             (json!([]), "no text"),
         ] {
@@ -387,7 +398,15 @@ mod tests {
     #[tokio::test]
     async fn a_reply_that_is_not_json_is_an_error() {
         let error = failure(ResponseTemplate::new(200).set_body_string("<html>")).await;
-        assert!(error.contains("request to the model failed"), "{error}");
+        assert!(error.contains("not JSON"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn a_reply_that_is_not_json_does_not_quote_it_in_full() {
+        let body = format!("<html>{}", "a person's words ".repeat(100));
+        let error = failure(ResponseTemplate::new(200).set_body_string(body)).await;
+        assert!(error.contains("<html>"), "{error}");
+        assert!(!error.contains(&"a person's words ".repeat(100)), "{error}");
     }
 
     #[tokio::test]
@@ -421,10 +440,12 @@ mod tests {
         config.request_timeout = Duration::from_millis(200);
         let llm = Llm::new(&config, "sk-test").unwrap();
         let error = generate(&llm).await.unwrap_err();
-        assert!(
-            format!("{error:#}").contains("error sending request"),
-            "{error:#}"
-        );
+        let timed_out = error.chain().any(|cause| {
+            cause
+                .downcast_ref::<reqwest::Error>()
+                .is_some_and(reqwest::Error::is_timeout)
+        });
+        assert!(timed_out, "{error:#}");
         assert!(llm.last_failure().is_some());
     }
 

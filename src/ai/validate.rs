@@ -15,8 +15,9 @@ use crate::model::{Action, ActionType, GuildPreferences};
 ///
 /// * a user who is not being judged, or who was already decided about, is dropped;
 /// * only the user's own new messages can be deleted, each in the channel it is in;
-/// * an action the server disabled, a timeout without a duration and a deletion with nothing to
-///   delete become [`ActionType::Null`] and delete nothing;
+/// * an action the server refuses (disabled, a timeout without a duration, a deletion with nothing
+///   to delete) keeps its valid deletions as a plain deletion when the server allows that, and
+///   otherwise becomes [`ActionType::Null`] and deletes nothing;
 /// * if the server disabled deleting, "doing nothing" cannot delete either;
 /// * durations are confined to what Discord and the bot support, and only kept where they apply.
 pub fn actions(
@@ -77,8 +78,12 @@ pub fn actions(
         };
         if let Some(why) = refusal {
             tracing::warn!("Not carrying out the model's {kind} of user {user_id}: {why}");
-            kind = ActionType::Null;
-            deletions.clear();
+            if !deletions.is_empty() && preferences.allows(ActionType::Delete) {
+                kind = ActionType::Delete;
+            } else {
+                kind = ActionType::Null;
+                deletions.clear();
+            }
         }
         // Deleting and nothing else is the delete action, whatever it is called.
         if kind == ActionType::Null && !preferences.allows(ActionType::Delete) {
@@ -101,13 +106,23 @@ pub fn actions(
             user_id,
             moderator_id,
             kind,
-            reason: decision.reason,
+            reason: reason(decision.reason),
             timeout_secs,
             ban_secs,
             deletions,
         });
     }
     actions
+}
+
+const MAX_REASON_CHARS: usize = 1000;
+
+/// The reason is stored and shown in the audit log, which cannot hold NUL characters.
+fn reason(text: String) -> String {
+    text.chars()
+        .filter(|&character| character != '\0')
+        .take(MAX_REASON_CHARS)
+        .collect()
 }
 
 #[cfg(test)]
@@ -240,18 +255,48 @@ mod tests {
     }
 
     #[test]
-    fn disabled_actions_do_nothing() {
+    fn disabled_actions_fall_back_to_deleting() {
         for kind in ActionType::TOGGLEABLE {
             let mut proposed = decision(ALICE, kind);
             proposed.timeout_secs = 60;
             proposed.ban_secs = 60;
             proposed.deletions = vec![deletion(GENERAL, 101)];
             let action = only(proposed, &without(kind));
-            assert_eq!(action.kind, ActionType::Null, "{kind}");
-            assert!(action.deletions.is_empty(), "{kind}");
+            if kind == ActionType::Delete {
+                assert_eq!(action.kind, ActionType::Null, "{kind}");
+                assert!(action.deletions.is_empty(), "{kind}");
+            } else {
+                assert_eq!(action.kind, ActionType::Delete, "{kind}");
+                assert_eq!(action.deletions, [deletion(GENERAL, 101)], "{kind}");
+            }
             assert_eq!((action.timeout_secs, action.ban_secs), (0, 0), "{kind}");
             assert_eq!(action.reason, format!("{kind} for 10"));
         }
+    }
+
+    #[test]
+    fn a_refused_action_does_nothing_when_deleting_is_disabled_too() {
+        for kind in ActionType::TOGGLEABLE {
+            let mut preferences = without(kind);
+            preferences.set_allowed(ActionType::Delete, false);
+            let mut proposed = decision(ALICE, kind);
+            proposed.deletions = vec![deletion(GENERAL, 101)];
+            let action = only(proposed, &preferences);
+            assert_eq!(action.kind, ActionType::Null, "{kind}");
+            assert!(action.deletions.is_empty(), "{kind}");
+        }
+    }
+
+    #[test]
+    fn the_reason_is_cleaned_and_cut_to_a_length() {
+        let mut warn = decision(ALICE, ActionType::Warn);
+        warn.reason = format!("a\0b{}", "é".repeat(2000));
+        let action = only(warn, &preferences());
+        assert_eq!(action.reason, format!("ab{}", "é".repeat(998)));
+
+        let mut short = decision(ALICE, ActionType::Warn);
+        short.reason = "spam\0".into();
+        assert_eq!(only(short, &preferences()).reason, "spam");
     }
 
     #[test]
@@ -312,10 +357,13 @@ mod tests {
         }
         for asked in [0, -1, i64::MIN] {
             let action = timeout(asked);
-            assert_eq!(action.kind, ActionType::Null, "{asked}");
+            assert_eq!(action.kind, ActionType::Delete, "{asked}");
             assert_eq!(action.timeout_secs, 0);
-            assert!(action.deletions.is_empty());
+            assert_eq!(action.deletions, [deletion(GENERAL, 101)]);
         }
+        let mut untimed = decision(ALICE, ActionType::Timeout);
+        untimed.timeout_secs = 0;
+        assert_eq!(only(untimed, &preferences()).kind, ActionType::Null);
     }
 
     #[test]

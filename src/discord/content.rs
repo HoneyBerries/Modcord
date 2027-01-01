@@ -96,19 +96,13 @@ fn has_flag(message: &Message, flag: MessageFlags) -> bool {
 }
 
 pub fn chat_message(message: &Message, names: &impl Names) -> ChatMessage {
-    // Embeds take the place of the text: they are what a reader mostly sees.
-    let content = if message.embeds.is_empty() {
-        display_text(&message.content, &message.mentions, names)
-    } else {
-        flatten(&message.embeds)
-    };
     ChatMessage {
         id: message.id,
         channel_id: message.channel_id,
         author_id: message.author.id,
         author_name: author_name(message, names),
         sent_at: *message.timestamp,
-        content,
+        content: content(message, names),
         images: message
             .attachments
             .iter()
@@ -119,6 +113,21 @@ pub fn chat_message(message: &Message, names: &impl Names) -> ChatMessage {
             })
             .collect(),
         reply_to: reply(message, names),
+    }
+}
+
+/// The message's own text comes first. Embeds follow it rather than replacing it, so that a link
+/// preview cannot hide what the person wrote from the model.
+fn content(message: &Message, names: &impl Names) -> String {
+    let text = display_text(&message.content, &message.mentions, names);
+    if message.embeds.is_empty() {
+        return text;
+    }
+    let embeds = flatten(&message.embeds);
+    if text.trim().is_empty() {
+        embeds
+    } else {
+        format!("{text}\n{embeds}")
     }
 }
 
@@ -402,7 +411,7 @@ mod tests {
     }
 
     #[test]
-    fn embeds_replace_the_text() {
+    fn embeds_are_added_after_the_text() {
         let read = read(json!({
             "content": "look <@10>",
             "embeds": [
@@ -420,9 +429,15 @@ mod tests {
         }));
         assert_eq!(
             read.content,
-            "**Title**\nBody <@10>\nAuthor: Writer\nFooter: Small print\nOne: 1\nTwo: 2\n\
-             URL: https://example.com/a\n\n-----------\n\nSecond\n\n-----------"
+            "look @Cached Nick\n**Title**\nBody <@10>\nAuthor: Writer\nFooter: Small print\nOne: 1\n\
+             Two: 2\nURL: https://example.com/a\n\n-----------\n\nSecond\n\n-----------"
         );
+    }
+
+    #[test]
+    fn an_embed_alone_has_no_leading_line() {
+        let read = read(json!({"content": " ", "embeds": [{"description": "Preview"}]}));
+        assert_eq!(read.content, "Preview\n\n-----------");
     }
 
     fn attachment(id: u64, filename: &str, width: Option<u32>) -> Value {

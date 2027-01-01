@@ -4,7 +4,7 @@
 
 use std::num::NonZeroU64;
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, anyhow, ensure};
 use serde_json::Value;
 use serenity::model::id::UserId;
 
@@ -21,25 +21,36 @@ pub struct Decision {
     pub deletions: Vec<MessageDeletion>,
 }
 
+/// Decisions that cannot be read are skipped with a warning, so that one bad entry does not cost the
+/// others. A reply that is not JSON, or has no `users` list, is an error.
 pub fn parse(reply: &str) -> Result<Vec<Decision>> {
-    if reply.trim().is_empty() {
-        tracing::error!("The model sent a blank reply");
-        return Ok(Vec::new());
-    }
     let root: Value = serde_json::from_str(reply).context("the model's reply is not valid JSON")?;
-    root.get("users")
+    let users = root
+        .get("users")
         .and_then(Value::as_array)
-        .context("the model's reply has no 'users' array")?
+        .context("the model's reply has no 'users' array")?;
+    Ok(users
         .iter()
-        .map(decision)
-        .collect()
+        .filter_map(|node| match decision(node) {
+            Ok(decision) => Some(decision),
+            Err(error) => {
+                tracing::warn!("Skipping a decision the model gave: {error:#}");
+                None
+            }
+        })
+        .collect())
 }
 
 fn decision(node: &Value) -> Result<Decision> {
     let name = text(node, "action")?;
-    let kind: ActionType = name.parse()?;
+    let kind: ActionType = name
+        .parse()
+        .map_err(|_| anyhow!("the model's reply has an unknown 'action'"))?;
     // Lifting a ban is for moderators and for bans that run out, never for the model.
-    ensure!(kind != ActionType::Unban, "unknown action type {name:?}");
+    ensure!(
+        kind != ActionType::Unban,
+        "the model's reply asks to unban, which it may not do"
+    );
 
     let mut deletions = Vec::new();
     let channels = node.get("channels").and_then(Value::as_array);
@@ -49,13 +60,13 @@ fn decision(node: &Value) -> Result<Decision> {
             .get("message_ids_to_delete")
             .and_then(Value::as_array);
         for message in messages.into_iter().flatten() {
-            deletions.push(MessageDeletion {
-                channel_id,
-                message_id: scalar(message)
-                    .and_then(|text| text.parse::<NonZeroU64>().ok())
-                    .context("the model's reply has a message id that is not a Discord id")?
-                    .into(),
-            });
+            match scalar(message).and_then(|text| text.parse::<NonZeroU64>().ok()) {
+                Some(message_id) => deletions.push(MessageDeletion {
+                    channel_id,
+                    message_id: message_id.into(),
+                }),
+                None => tracing::warn!("Skipping a message id the model gave that is not valid"),
+            }
         }
     }
 
@@ -201,29 +212,30 @@ mod tests {
     }
 
     #[test]
-    fn a_blank_reply_decides_nothing() {
-        assert!(parse(" \n").unwrap().is_empty());
-        assert!(parse(r#"{"users":[]}"#).unwrap().is_empty());
-    }
-
-    #[test]
     fn replies_that_cannot_be_understood_are_rejected() {
         for reply in [
             "not json",
+            "",
+            " \n",
             "```json\n{\"users\":[]}\n```",
             "{\"users\":[",
             "[]",
             "{}",
             r#"{"users":{}}"#,
-            r#"{"users":[null]}"#,
         ] {
-            assert!(parse(reply).is_err(), "{reply}");
+            assert!(parse(reply).is_err(), "{reply:?}");
         }
     }
 
     #[test]
-    fn one_bad_entry_rejects_the_whole_reply() {
+    fn a_reply_with_no_decisions_decides_nothing() {
+        assert!(parse(r#"{"users":[]}"#).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_bad_decision_is_skipped_and_the_others_survive() {
         for changes in [
+            json!(null),
             json!({"user_id": null}),
             json!({"user_id": "alice"}),
             json!({"user_id": "0"}),
@@ -234,19 +246,41 @@ mod tests {
             json!({"reason": "  "}),
             json!({"reason": ["why"]}),
             json!({"channels": [{}]}),
-            json!({"channels": [{"channel_id": "30", "message_ids_to_delete": ["x"]}]}),
-            json!({"channels": [{"channel_id": "30", "message_ids_to_delete": [null]}]}),
         ] {
-            let good = user(json!({}));
-            let reply = json!({"users": [good, user(changes.clone())]}).to_string();
-            assert!(parse(&reply).is_err(), "{changes}");
+            let bad = if changes.is_null() {
+                changes.clone()
+            } else {
+                user(changes.clone())
+            };
+            let reply = json!({"users": [
+                user(json!({})),
+                bad,
+                user(json!({"user_id": "11"})),
+            ]})
+            .to_string();
+            let ids: Vec<_> = parse(&reply)
+                .unwrap_or_else(|error| panic!("{changes}: {error:#}"))
+                .iter()
+                .map(|decision| decision.user_id.get())
+                .collect();
+            assert_eq!(ids, [10, 11], "{changes}");
         }
     }
 
     #[test]
-    fn errors_do_not_quote_the_reply() {
-        let error = one(json!({"reason": "you said hunter2", "user_id": "nobody"})).unwrap_err();
-        let error = format!("{error:#}");
+    fn a_bad_message_id_is_skipped_on_its_own() {
+        let decision = one(json!({"channels": [{
+            "channel_id": "30",
+            "message_ids_to_delete": ["x", null, "0", "101", 102, -5],
+        }]}))
+        .unwrap();
+        assert_eq!(decision.deletions, [deletion(30, 101), deletion(30, 102)]);
+    }
+
+    #[test]
+    fn a_decision_that_cannot_be_read_does_not_quote_the_reply() {
+        let node = user(json!({"reason": "you said hunter2", "user_id": "nobody"}));
+        let error = format!("{:#}", decision(&node).unwrap_err());
         assert!(
             error.contains("user_id") && !error.contains("hunter2"),
             "{error}"
