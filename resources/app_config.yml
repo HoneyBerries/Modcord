@@ -91,6 +91,6 @@ ai_settings:
   # take, so lower this to your provider's limit. 0 sends none.
   max_images: 16
 
-  # Most videos and GIFs sent with one request, from new messages only. Set it to 0 for a model
-  # that takes no video.
+  # Most videos and GIFs sent with one request. New messages come first, then history. Set it to
+  # 0 for a model that takes no video.
   max_videos: 32

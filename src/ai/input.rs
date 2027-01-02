@@ -200,8 +200,7 @@ fn take_turns(mut queue: Vec<Candidate>) -> Vec<Candidate> {
 }
 
 /// Which media go with each message, and how many of new messages the limits left out. New messages
-/// come before history, which fills the image places left over, newest first. History gives no
-/// videos, as each is costly and would be paid for on every run.
+/// come before history, which fills the places left over, newest first.
 fn select(
     messages: Vec<(&ChatMessage, bool)>,
     limits: MediaCount,
@@ -219,17 +218,18 @@ fn select(
     };
     let over_limit = over(new_images.len(), limits.images) + over(new_videos.len(), limits.videos);
 
-    let history_images = match step {
-        Step::Everything => candidates(&messages, false, MediaKind::Image),
+    let history = |kind| match step {
+        Step::Everything => candidates(&messages, false, kind),
         _ => Vec::new(),
     };
-    let images = new_images.into_iter().chain(history_images);
+    let images = new_images.into_iter().chain(history(MediaKind::Image));
     let images = images.take(if step == Step::NoMedia {
         0
     } else {
         limits.images
     });
-    let videos = new_videos.into_iter().take(match step {
+    let videos = new_videos.into_iter().chain(history(MediaKind::Video));
+    let videos = videos.take(match step {
         Step::Everything | Step::NewMessages => limits.videos,
         Step::NewImages | Step::NoMedia => 0,
     });
@@ -806,10 +806,11 @@ mod tests {
     }
 
     #[test]
-    fn history_gives_images_but_never_videos() {
+    fn history_gives_videos_as_well_as_images() {
         let mut batch = batch();
         batch.history[0].media = vec![media("v", MediaKind::Video), media("i", MediaKind::Image)];
-        assert_eq!(sent(&batch, 16, 4), [row(50, &["i"], 1)]);
+        assert_eq!(sent(&batch, 16, 4), [row(50, &["i", "v"], 0)]);
+        assert_eq!(sent(&batch, 16, 0), [row(50, &["i"], 1)]);
     }
 
     /// Images named `{message}-{n}`.
