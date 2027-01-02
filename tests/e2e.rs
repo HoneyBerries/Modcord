@@ -413,7 +413,7 @@ async fn a_model_failure_takes_no_action_and_the_bot_keeps_working() -> Result<(
 async fn an_outage_keeps_the_data_of_a_server() -> Result<()> {
     let harness = Harness::start().await?;
     harness.save_preferences(&set_up_preferences(true)).await?;
-    harness.app.db.record_action(&stored_action()).await?;
+    harness.app.database.record_action(&stored_action()).await?;
 
     harness.gateway.dispatch(
         "GUILD_DELETE",
@@ -432,7 +432,7 @@ async fn an_outage_keeps_the_data_of_a_server() -> Result<()> {
 async fn a_server_the_bot_left_has_its_data_purged() -> Result<()> {
     let harness = Harness::start().await?;
     harness.save_preferences(&set_up_preferences(true)).await?;
-    harness.app.db.record_action(&stored_action()).await?;
+    harness.app.database.record_action(&stored_action()).await?;
 
     harness
         .gateway
@@ -623,10 +623,10 @@ async fn accepting_and_rejecting_at_once_leaves_one_outcome() -> Result<()> {
     let harness = Harness::start().await?;
     harness.save_preferences(&set_up_preferences(true)).await?;
     let action = banned_alice();
-    harness.app.db.record_action(&action).await?;
+    harness.app.database.record_action(&action).await?;
     let appeal = harness
         .app
-        .db
+        .database
         .create_appeal(GUILD.into(), ALICE.into(), action.id, "it was a mistake")
         .await?
         .expect("the appeal is stored");
@@ -660,7 +660,7 @@ async fn accepting_and_rejecting_at_once_leaves_one_outcome() -> Result<()> {
     })
     .await;
     let replies = follow_ups(&calls);
-    let accepted = harness.app.db.action_reversed(action.id).await?;
+    let accepted = harness.app.database.action_reversed(action.id).await?;
 
     assert_eq!(
         replies
@@ -682,7 +682,14 @@ async fn accepting_and_rejecting_at_once_leaves_one_outcome() -> Result<()> {
         })
         .count();
     assert_eq!(unbans, usize::from(accepted));
-    assert!(harness.app.db.open_appeals(GUILD.into()).await?.is_empty());
+    assert!(
+        harness
+            .app
+            .database
+            .open_appeals(GUILD.into())
+            .await?
+            .is_empty()
+    );
     harness.shutdown().await
 }
 
@@ -701,10 +708,10 @@ async fn an_appeal_on_a_reversed_action_is_refused() -> Result<()> {
     let harness = Harness::start().await?;
     harness.save_preferences(&set_up_preferences(true)).await?;
     let action = banned_alice();
-    harness.app.db.record_action(&action).await?;
+    harness.app.database.record_action(&action).await?;
     harness
         .app
-        .db
+        .database
         .record_reversal(action.id, "rolled back")
         .await?;
 
@@ -717,7 +724,14 @@ async fn an_appeal_on_a_reversed_action_is_refused() -> Result<()> {
     ));
     replied_with(&harness, mark, "already reversed").await;
 
-    assert!(harness.app.db.open_appeals(GUILD.into()).await?.is_empty());
+    assert!(
+        harness
+            .app
+            .database
+            .open_appeals(GUILD.into())
+            .await?
+            .is_empty()
+    );
     harness.shutdown().await
 }
 
@@ -727,10 +741,10 @@ async fn an_admin_can_close_an_open_appeal_whose_action_was_reversed() -> Result
     let harness = Harness::start().await?;
     harness.save_preferences(&set_up_preferences(true)).await?;
     let action = banned_alice();
-    harness.app.db.record_action(&action).await?;
+    harness.app.database.record_action(&action).await?;
     let appeal = harness
         .app
-        .db
+        .database
         .create_appeal(GUILD.into(), ALICE.into(), action.id, "please")
         .await?
         .expect("the appeal is stored");
@@ -759,7 +773,14 @@ async fn an_admin_can_close_an_open_appeal_whose_action_was_reversed() -> Result
     ));
     replied_with(&harness, mark, "Appeal rejected.").await;
 
-    assert!(harness.app.db.open_appeals(GUILD.into()).await?.is_empty());
+    assert!(
+        harness
+            .app
+            .database
+            .open_appeals(GUILD.into())
+            .await?
+            .is_empty()
+    );
     harness.shutdown().await
 }
 
@@ -829,10 +850,10 @@ async fn accepting_an_appeal_for_a_ban_already_lifted_by_hand_succeeds() -> Resu
         .await;
 
     let action = banned_alice();
-    harness.app.db.record_action(&action).await?;
+    harness.app.database.record_action(&action).await?;
     let appeal = harness
         .app
-        .db
+        .database
         .create_appeal(GUILD.into(), ALICE.into(), action.id, "it was a mistake")
         .await?
         .expect("the appeal is stored");
@@ -854,7 +875,14 @@ async fn accepting_an_appeal_for_a_ban_already_lifted_by_hand_succeeds() -> Resu
     ));
     replied_with(&harness, mark, "Appeal accepted.").await;
 
-    assert!(harness.app.db.action_reversed(action.id).await?);
-    assert!(harness.app.db.open_appeals(GUILD.into()).await?.is_empty());
+    assert!(harness.app.database.action_reversed(action.id).await?);
+    assert!(
+        harness
+            .app
+            .database
+            .open_appeals(GUILD.into())
+            .await?
+            .is_empty()
+    );
     harness.shutdown().await
 }

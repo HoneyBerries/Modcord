@@ -186,7 +186,7 @@ fn parse_env_value(value: &str) -> Result<&str, &'static str> {
 pub struct Secrets {
     pub discord_token: String,
     pub openai_api_key: String,
-    pub db_password: String,
+    pub database_password: String,
 }
 
 impl Secrets {
@@ -199,7 +199,7 @@ impl Secrets {
         Ok(Self {
             discord_token: require("DISCORD_BOT_TOKEN")?,
             openai_api_key: require("OPENAI_API_KEY")?,
-            db_password: require("POSTGRES_DB_PASSWORD")?,
+            database_password: require("POSTGRES_DB_PASSWORD")?,
         })
     }
 }
@@ -330,7 +330,7 @@ impl Config {
         .collect();
         ensure!(blank.is_empty(), "fill in {}", blank.join(", "));
 
-        crate::db::validate_url(&database.url).context("database.url")?;
+        crate::database::validate_url(&database.url).context("database.url")?;
 
         let base_url = ai_settings.base_url.trim().trim_end_matches('/').to_owned();
         ensure!(
@@ -797,14 +797,14 @@ mod tests {
         assert_eq!(env.get("E"), None);
         assert_eq!(env.get("F"), None);
 
-        let db = self::env(
+        let database = self::env(
             &[
                 ("DB_URL", "postgresql://file/db"),
                 ("DB_USERNAME", "someone"),
             ],
             &[("DB_URL", "postgresql://process/db")],
         );
-        let config = Config::parse(&filled(), texts(), &db).unwrap();
+        let config = Config::parse(&filled(), texts(), &database).unwrap();
         assert_eq!(config.database.url, "postgresql://process/db");
         assert_eq!(config.database.username, "someone");
     }
@@ -886,7 +886,7 @@ mod tests {
         let secrets = Secrets::from_env(&env(&all, &[])).unwrap();
         assert_eq!(secrets.discord_token, "token-1");
         assert_eq!(secrets.openai_api_key, "key-2");
-        assert_eq!(secrets.db_password, "password-3");
+        assert_eq!(secrets.database_password, "password-3");
         assert_eq!(format!("{secrets:?}"), "Secrets { <redacted> }");
 
         for (missing, _) in all {

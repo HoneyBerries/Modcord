@@ -57,12 +57,12 @@ pub async fn execute(app: &App, ctx: &Context, action: &Action) -> bool {
         Ok(applied) => applied,
         Err(error) => {
             log_failure(
-                &format!("{} user {}", action.kind.db_name(), action.user_id),
+                &format!("{} user {}", action.kind.database_name(), action.user_id),
                 action,
                 &error,
             );
             if refused_outright(action.kind, &error)
-                && let Err(record) = app.db.record_reversal(action.id, NOT_APPLIED).await
+                && let Err(record) = app.database.record_reversal(action.id, NOT_APPLIED).await
             {
                 error!(action = %action.id, guild = %action.guild_id, "could not record that the action was not applied: {record:#}");
             }
@@ -239,7 +239,7 @@ fn timeout_until(now: DateTime<Utc>, secs: i64) -> Option<DateTime<Utc>> {
 fn failure_notice(kind: ActionType, user: UserId) -> String {
     format!(
         "⚠️ Could not {} <@{user}>: the Modcord role is too low or lacks permission. Run `/setup` to diagnose.",
-        kind.db_name()
+        kind.database_name()
     )
 }
 

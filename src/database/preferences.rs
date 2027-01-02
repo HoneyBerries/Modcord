@@ -3,10 +3,10 @@ use serenity::model::id::{ChannelId, GuildId};
 use sqlx::Row;
 use sqlx::postgres::PgRow;
 
-use super::{Db, optional_id};
+use super::{Database, optional_id};
 use crate::model::GuildPreferences;
 
-impl Db {
+impl Database {
     /// `None` means the server has never been set up.
     pub async fn preferences(&self, guild: GuildId) -> Result<Option<GuildPreferences>> {
         self.run("load guild preferences", async |connection| {

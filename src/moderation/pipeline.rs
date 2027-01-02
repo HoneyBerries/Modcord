@@ -21,7 +21,7 @@ use super::execute::execute;
 use super::queue::Ticket;
 use crate::ai::{self, ChatMessage};
 use crate::app::App;
-use crate::db::Gone;
+use crate::database::Gone;
 use crate::model::{Action, GuildPreferences};
 
 /// How many of one run's actions are carried out at the same time. Discord rate limits writes, so more
@@ -130,7 +130,7 @@ async fn decide(
     batch: &[ChatMessage],
 ) -> Result<Vec<Action>> {
     let moderation = build_batch(app, ctx, guild, batch).await?;
-    let rules = app.db.guild_rules(guild).await?;
+    let rules = app.database.guild_rules(guild).await?;
     let server_rules = ai::prompt::text_or(
         rules.as_ref().and_then(|rules| rules.rules_text.as_deref()),
         &app.config.generic_server_rules,
@@ -150,7 +150,7 @@ async fn decide(
 /// The action is recorded before anything is done, so that a temporary ban is never applied without a
 /// record that will lift it. An action that cannot be recorded is not carried out.
 async fn carry_out(app: &App, ctx: &Context, action: &Action) {
-    match app.db.record_action(action).await {
+    match app.database.record_action(action).await {
         Ok(()) => {
             execute(app, ctx, action).await;
         }

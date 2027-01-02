@@ -93,7 +93,7 @@ pub async fn build_batch(
                 RoleId::new(guild.get()),
             ),
             past_actions: app
-                .db
+                .database
                 .recent_actions_for_member(guild, author, since)
                 .await?,
         });
@@ -102,7 +102,7 @@ pub async fn build_batch(
     let mut channels = Vec::with_capacity(new_channels.len());
     for channel in new_channels {
         let name = channel_name(ctx, limit, guild, channel).await;
-        let stored = app.db.channel_guidelines(guild, channel).await?;
+        let stored = app.database.channel_guidelines(guild, channel).await?;
         let guidelines = text_or(
             stored.as_ref().and_then(|stored| stored.text.as_deref()),
             &app.config.generic_channel_guidelines,

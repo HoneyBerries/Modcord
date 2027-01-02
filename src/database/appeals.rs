@@ -8,7 +8,7 @@ use sqlx::{PgConnection, Row};
 use uuid::Uuid;
 
 use super::actions::{self, attach_deletions};
-use super::{Db, optional_id};
+use super::{Database, optional_id};
 use crate::model::Appeal;
 
 macro_rules! select_appeals {
@@ -38,7 +38,7 @@ macro_rules! select_pending_appeals {
     };
 }
 
-impl Db {
+impl Database {
     /// Fails with [`Gone`](super::Gone) if the action or its server is no longer stored. Returns `None`
     /// if the action has been reversed, in which case nothing is stored. The action's row is locked
     /// first, and a reversal takes the same lock, so a reversal cannot commit between the check and the

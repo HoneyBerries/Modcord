@@ -53,7 +53,7 @@ impl ActionType {
     }
 
     /// The spelling stored in `guild_moderation_actions.action`.
-    pub fn db_name(self) -> &'static str {
+    pub fn database_name(self) -> &'static str {
         match self {
             Self::Ban => "BAN",
             Self::Unban => "UNBAN",
@@ -250,7 +250,7 @@ mod tests {
         assert_eq!(" BaN ".parse(), Ok(ActionType::Ban));
         assert_eq!("NULL".parse(), Ok(ActionType::Null));
         for kind in ActionType::ALL {
-            assert_eq!(kind.db_name().parse(), Ok(kind));
+            assert_eq!(kind.database_name().parse(), Ok(kind));
             assert_eq!(kind.to_string().parse(), Ok(kind));
         }
         assert_eq!(

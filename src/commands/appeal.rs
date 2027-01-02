@@ -30,7 +30,7 @@ use uuid::Uuid;
 
 use super::shared::{self, Context, reply};
 use crate::app::App;
-use crate::db::Gone;
+use crate::database::Gone;
 use crate::discord::client::{Data, Error};
 use crate::discord::embeds::{
     AppealVerdict, appeal_decision_dm, appeal_for_admins, appeal_for_appellant, appeal_resolved,
@@ -159,7 +159,7 @@ async fn list(
         return reply(ctx, LIMIT_NOT_POSITIVE).await;
     }
 
-    let appeals = ctx.data().app.db.open_appeals(guild).await?;
+    let appeals = ctx.data().app.database.open_appeals(guild).await?;
     if appeals.is_empty() {
         return reply(ctx, NO_OPEN_APPEALS).await;
     }
@@ -198,7 +198,7 @@ async fn user(
     let appeals = ctx
         .data()
         .app
-        .db
+        .database
         .open_appeals_for_member(guild, user.id)
         .await?;
     if appeals.is_empty() {
@@ -242,7 +242,7 @@ async fn get(
         Err(text) => return reply(ctx, text).await,
     };
 
-    let Some(appeal) = ctx.data().app.db.appeal(guild, appeal_id).await? else {
+    let Some(appeal) = ctx.data().app.database.appeal(guild, appeal_id).await? else {
         return reply(ctx, APPEAL_NOT_FOUND).await;
     };
     let Some(face) = appellant_face(ctx, appeal.user_id).await else {
@@ -277,7 +277,7 @@ async fn close(
     let closed = ctx
         .data()
         .app
-        .db
+        .database
         .close_appeal(guild, appeal_id, &note)
         .await?;
     if closed {
@@ -381,7 +381,7 @@ async fn send_appeal(app: &App, ctx: &DiscordContext, modal: &ModalInteraction) 
         Err(text) => return Ok(text.to_owned()),
     };
 
-    let Some(action) = app.db.action(action_id).await? else {
+    let Some(action) = app.database.action(action_id).await? else {
         return Ok(NO_LONGER_EXISTS.to_owned());
     };
     // Answered the same as a missing action, so a member cannot probe for other people's actions.
@@ -396,7 +396,7 @@ async fn send_appeal(app: &App, ctx: &DiscordContext, modal: &ModalInteraction) 
         return Ok(NOT_APPEALABLE.to_owned());
     }
     if app
-        .db
+        .database
         .appealed_action_ids(user, Some(action.guild_id))
         .await?
         .contains(&action.id)
@@ -408,7 +408,7 @@ async fn send_appeal(app: &App, ctx: &DiscordContext, modal: &ModalInteraction) 
     };
 
     let appeal_id = match app
-        .db
+        .database
         .create_appeal(action.guild_id, user, action.id, reason)
         .await
     {
@@ -422,7 +422,7 @@ async fn send_appeal(app: &App, ctx: &DiscordContext, modal: &ModalInteraction) 
     };
 
     let appeal = app
-        .db
+        .database
         .appeal(action.guild_id, appeal_id)
         .await?
         .ok_or_else(|| anyhow!("appeal {appeal_id} was stored but cannot be read back"))?;
@@ -469,13 +469,13 @@ async fn resolve(app: &App, ctx: &DiscordContext, button: &ComponentInteraction)
     let Some(guild) = button.guild_id else {
         return Ok(GUILD_NOT_FOUND.to_owned());
     };
-    let Some(appeal) = app.db.appeal(guild, appeal_id).await? else {
+    let Some(appeal) = app.database.appeal(guild, appeal_id).await? else {
         return Ok(ALREADY_RESOLVED.to_owned());
     };
 
     let moderator = &button.user;
     let note = verdict_note(verdict, &moderator.name);
-    if !app.db.close_appeal(guild, appeal_id, &note).await? {
+    if !app.database.close_appeal(guild, appeal_id, &note).await? {
         return Ok(ALREADY_RESOLVED.to_owned());
     }
     if verdict == AppealVerdict::Accepted {
@@ -515,7 +515,7 @@ async fn resolve(app: &App, ctx: &DiscordContext, button: &ComponentInteraction)
 /// The answer when accepting an appeal could not be carried out. The appeal is opened again, so a
 /// moderator can still decide it once the action can be undone.
 async fn reopened_after_failure(app: &App, guild: GuildId, appeal_id: Uuid) -> String {
-    match app.db.reopen_appeal(guild, appeal_id).await {
+    match app.database.reopen_appeal(guild, appeal_id).await {
         Ok(true) => format!("{ROLLBACK_FAILED} The appeal is open again."),
         Ok(false) | Err(_) => {
             error!(appeal = %appeal_id, guild = %guild, "could not open the appeal again after its accepting failed");
@@ -534,7 +534,7 @@ async fn undo_for_accepted(
     appeal: &Appeal,
     moderator: &str,
 ) -> Result<bool> {
-    if app.db.action_reversed(appeal.action.id).await? {
+    if app.database.action_reversed(appeal.action.id).await? {
         return Ok(true);
     }
     let reason = format!("Appeal accepted by {moderator}");
@@ -550,12 +550,12 @@ async fn appealable_actions(
 ) -> Result<Vec<Action>> {
     let (actions, appealed) = match guild {
         Some(guild) => (
-            app.db.actions_for_member(guild, user).await?,
-            app.db.appealed_action_ids(user, Some(guild)).await?,
+            app.database.actions_for_member(guild, user).await?,
+            app.database.appealed_action_ids(user, Some(guild)).await?,
         ),
         None => (
-            app.db.actions_for_user(user).await?,
-            app.db.appealed_action_ids(user, None).await?,
+            app.database.actions_for_user(user).await?,
+            app.database.appealed_action_ids(user, None).await?,
         ),
     };
     let candidates: Vec<Action> = actions
@@ -588,7 +588,7 @@ fn offered(candidates: Vec<Action>, enabled: &HashSet<GuildId>) -> Vec<Action> {
 /// The text of one select menu option. Outside the server, the server's name tells the actions
 /// apart. A server the bot is no longer in is shown as a DM.
 fn option_label(action: &Action, guild_name: Option<&str>, in_dm: bool) -> String {
-    let kind = action.kind.db_name();
+    let kind = action.kind.database_name();
     let reason = shorten(&action.reason, MAX_REASON_PREVIEW_CHARS);
     let label = match guild_name {
         None => format!("{kind} (DM)"),

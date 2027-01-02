@@ -107,7 +107,7 @@ async fn run_every<F, Fut>(
             () = app.shutdown.cancelled() => return,
             _ = ticker.tick() => {}
         }
-        if let Err(error) = app.db.ping().await {
+        if let Err(error) = app.database.ping().await {
             warn!("skipping the {name} because the database is unavailable: {error:#}");
             continue;
         }
@@ -129,7 +129,7 @@ async fn sync_rules(app: &App, ctx: &Context) {
 
 async fn sync_server_rules(app: &App, ctx: &Context, guild: GuildId) -> anyhow::Result<()> {
     onboarding::ensure_guild(app, ctx, guild).await?;
-    let stored = app.db.guild_rules(guild).await?;
+    let stored = app.database.guild_rules(guild).await?;
     let Some(channel) = rules_channel(app, ctx, guild, stored.as_ref()).await? else {
         debug!(guild = %guild, "no rules channel is configured");
         let none = GuildRules {
@@ -138,7 +138,7 @@ async fn sync_server_rules(app: &App, ctx: &Context, guild: GuildId) -> anyhow::
             rules_text: None,
         };
         if rules_changed(stored.as_ref(), &none) {
-            app.db.save_guild_rules(&none).await?;
+            app.database.save_guild_rules(&none).await?;
         }
         return Ok(());
     };
@@ -162,7 +162,7 @@ async fn sync_server_rules(app: &App, ctx: &Context, guild: GuildId) -> anyhow::
         rules_text: Some(text),
     };
     if rules_changed(stored.as_ref(), &fresh) {
-        app.db.save_guild_rules(&fresh).await?;
+        app.database.save_guild_rules(&fresh).await?;
     }
     Ok(())
 }
@@ -190,7 +190,7 @@ async fn rules_channel(
     stored: Option<&GuildRules>,
 ) -> anyhow::Result<Option<ChannelId>> {
     if let Some(channel) = app
-        .db
+        .database
         .preferences(guild)
         .await?
         .and_then(|preferences| preferences.rules_channel_id)
@@ -232,7 +232,7 @@ async fn sync_server_guidelines(app: &App, ctx: &Context, guild: GuildId) -> any
             .collect()
     };
     let stored: HashMap<ChannelId, ChannelGuidelines> = app
-        .db
+        .database
         .guild_channel_guidelines(guild)
         .await?
         .into_iter()
@@ -248,7 +248,7 @@ async fn sync_server_guidelines(app: &App, ctx: &Context, guild: GuildId) -> any
         if !guidelines_changed(stored.get(&channel), &guidelines) {
             continue;
         }
-        if let Err(error) = app.db.save_channel_guidelines(&guidelines).await {
+        if let Err(error) = app.database.save_channel_guidelines(&guidelines).await {
             warn!(guild = %guild, channel = %channel, "could not store the channel guidelines: {error:#}");
         }
     }
@@ -257,7 +257,7 @@ async fn sync_server_guidelines(app: &App, ctx: &Context, guild: GuildId) -> any
 
 /// Lifts the temporary bans that have run out, in the servers the bot is still in.
 async fn lift_expired_bans(app: &App, ctx: &Context) {
-    let expired = match app.db.expired_bans().await {
+    let expired = match app.database.expired_bans().await {
         Ok(expired) => expired,
         Err(error) => {
             warn!("could not load the expired bans: {error:#}");
@@ -288,14 +288,14 @@ async fn lift_ban(app: &App, ctx: &Context, ban: &Action) {
         }
     };
     info!(guild = %ban.guild_id, user = %ban.user_id, action = %ban.id, "the ban has run out ({note})");
-    if let Err(error) = app.db.record_reversal(ban.id, note).await {
+    if let Err(error) = app.database.record_reversal(ban.id, note).await {
         warn!(action = %ban.id, "could not record that the ban was lifted: {error:#}");
     }
 }
 
 async fn purge_expired_data(app: &App) {
     let actions = match app
-        .db
+        .database
         .purge_old_actions(app.config.retention.actions_days)
         .await
     {
@@ -306,7 +306,7 @@ async fn purge_expired_data(app: &App) {
         }
     };
     let appeals = match app
-        .db
+        .database
         .redact_old_appeals(app.config.retention.appeal_text_days)
         .await
     {

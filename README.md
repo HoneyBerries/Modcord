@@ -163,7 +163,7 @@ When the bot joins a server, it finds the rules and audit-log channels, creates 
 
 ## Tests and CI
 
-Tests live in `src/` (unit tests next to the code they test), `tests/db.rs` (the database,
+Tests live in `src/` (unit tests next to the code they test), `tests/database.rs` (the database,
 against a PostgreSQL container, so they need Docker) and `tests/live_llm.rs` (the real model,
 opt-in).
 
@@ -318,7 +318,7 @@ volumes.
 
 - `src/main.rs`: start-up and shutdown
 - `src/config.rs`: configuration, secrets, and the first-start files
-- `src/db/`: PostgreSQL access and the migration takeover
+- `src/database/`: PostgreSQL access and the migration takeover
 - `src/ai/`: the model call, its input, schema, reply parsing and validation
 - `src/moderation/`: the per-server queues, batch building, and carrying out actions
 - `src/discord/`: the gateway connection, events, embeds, onboarding and permissions

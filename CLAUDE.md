@@ -10,8 +10,8 @@ cargo run -- --runtest                     # start, wait for Ready, shut down cl
 cargo build --release --locked             # optimised binary in target/release/modcord
 cargo test                                 # unit tests: offline, no Docker
 cargo test --locked <name_substring>       # tests whose path contains the substring
-cargo test --locked --test e2e -- --include-ignored          # one test file (e2e, db); needs Docker
-cargo test --locked --test db <name> -- --include-ignored    # one Docker-backed test
+cargo test --locked --test e2e -- --include-ignored          # one test file (e2e, database); needs Docker
+cargo test --locked --test database <name> -- --include-ignored    # one Docker-backed test
 cargo test --locked -- --include-ignored   # also the Docker-backed database tests (CI's checks job)
 cargo test --test live_llm -- --include-ignored --nocapture   # real model; needs MODCORD_LIVE_LLM=1 and OPENAI_API_KEY
 cargo fmt                                  # format; CI runs `cargo fmt --check`
@@ -54,8 +54,8 @@ released as v3.12.5; its Liquibase changelogs are now `migrations/`.
 
 1. `Env::load` reads `.env`; `logging::init` sets up the console and `logs/latest.log`.
 2. `config::create_missing_files`, then `Config::load` and `Secrets::from_env` (fails fast, naming the key).
-3. `Llm::new` (model client), then `Db::connect`, which opens the pool and runs the migrations, taking over
-   a Liquibase-managed database first (`src/db/migrate.rs`).
+3. `Llm::new` (model client), then `Database::connect`, which opens the pool and runs the migrations, taking over
+   a Liquibase-managed database first (`src/database/migrate.rs`).
 4. `App::new` wraps everything in an `Arc<App>`. `client::run` connects to the gateway. `tasks::spawn` starts
    the background jobs once the bot is ready.
 
@@ -79,7 +79,7 @@ dropped, and in-progress runs get up to 10 seconds to finish.
    (`media_not_shown`). One bad file fails a whole request, so a failed one is asked again with less:
    media of new messages only, then their images only, then none, skipping a step that would send the
    same. A timeout (ours, 408 or 504) goes straight to none; 401 and 429 are not asked again.
-4. Every decided action is written to the database with `db.record_action` before Discord is touched. An
+4. Every decided action is written to the database with `database.record_action` before Discord is touched. An
    action that cannot be recorded is not carried out, so a temporary ban is never applied without a record
    that will lift it.
 5. `moderation/execute.rs` carries out the recorded actions: DM the user, delete messages, apply the
@@ -100,12 +100,12 @@ dropped or turned into something safe. A malformed single decision is skipped; t
 
 ### Database
 
-`src/db/` holds the repositories as `Db` methods. Every query has a client-side time limit. Connections
+`src/database/` holds the repositories as `Database` methods. Every query has a client-side time limit. Connections
 expire after 10 minutes, and one idle for more than 3 minutes is pinged before it is reused. Schema changes are sqlx migrations in
 `migrations/`, generated from the Liquibase changelogs; migration 0019 was never released and does not exist.
 Do not edit an applied migration. Add a new numbered file for every schema change.
 
-The takeover (`src/db/migrate.rs`) records the Liquibase changelogs already applied in sqlx's table, then
+The takeover (`src/database/migrate.rs`) records the Liquibase changelogs already applied in sqlx's table, then
 runs the rest. It never changes Liquibase's own tables. It works only on a database whose history is a
 complete prefix of the migration list; anything else stops startup with nothing changed. It is the reason a
 Java rollback still works: the schema is at v23 and Rust adds no schema changes after it.
@@ -131,8 +131,8 @@ Each job skips its run with a warning if the database does not answer a ping.
 - `src/logging.rs`: console and `logs/latest.log` (rotated daily, compressed)
 - `src/model.rs`: domain types (actions, appeals, preferences, exemptions)
 - `src/app.rs`: `App`, the shared state, and the per-server settings cache. Settings writes go through `App`
-  (which calls `forget_guild`), not straight to `Db`, or stale values are served.
-- `src/db/`: PostgreSQL access, migrations, the Liquibase takeover
+  (which calls `forget_guild`), not straight to `Database`, or stale values are served.
+- `src/database/`: PostgreSQL access, migrations, the Liquibase takeover
 - `src/ai/`: the model call (`inference`), the batch sent to it and which media go with it (`input`), the JSON schema (`schema`),
   reply parsing (`parser`), the system prompt (`prompt`), and checks on the reply (`validate`)
 - `src/moderation/`: queues, pipeline, batch collection, execution, rollback
@@ -155,7 +155,7 @@ Each job skips its run with a warning if the database does not answer a ping.
 ## Tests
 
 - Unit tests: inline, run by `cargo test`.
-- `tests/db.rs`: the database layer against a PostgreSQL container (`testcontainers`). Marked
+- `tests/database.rs`: the database layer against a PostgreSQL container (`testcontainers`). Marked
   `#[ignore = "needs Docker"]`, so they run with `--include-ignored`.
 - `tests/e2e.rs`: the real `client::run` against a fake Discord REST API, gateway and model
   (`tests/support/`) and a real PostgreSQL container. Asserts on REST calls and stored rows. Needs Docker.

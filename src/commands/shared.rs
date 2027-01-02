@@ -14,10 +14,13 @@ pub(super) type Context<'a> = poise::Context<'a, Data, Error>;
 /// Whether the user is listed as a special user, who passes every permission check. An unreadable
 /// list counts as not listed.
 pub(super) async fn is_special(app: &App, user: UserId) -> bool {
-    app.db.is_special_user(user).await.unwrap_or_else(|error| {
-        warn!(user = %user, "could not read the special users: {error:#}");
-        false
-    })
+    app.database
+        .is_special_user(user)
+        .await
+        .unwrap_or_else(|error| {
+            warn!(user = %user, "could not read the special users: {error:#}");
+            false
+        })
 }
 
 /// Whether a member holding `held` has any of the `required` permissions. Administrators have all.

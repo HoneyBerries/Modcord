@@ -19,7 +19,7 @@ use chrono::Utc;
 use modcord::ai::Llm;
 use modcord::app::App;
 use modcord::config::{self, Config, Env};
-use modcord::db::Db;
+use modcord::database::Database;
 use modcord::discord::client;
 use modcord::model::GuildPreferences;
 use serde_json::{Value, json};
@@ -137,8 +137,8 @@ impl Harness {
 
         let config = Config::load(&home, &Env::new(HashMap::new(), HashMap::new()))?;
         let llm_client = Llm::new(&config.ai, "test-key")?;
-        let db = Db::connect(&config.database, "postgres").await?;
-        let app = Arc::new(App::new(config, db, llm_client, run_test));
+        let database = Database::connect(&config.database, "postgres").await?;
+        let app = Arc::new(App::new(config, database, llm_client, run_test));
         let http = HttpBuilder::new("test-token")
             .proxy(discord.uri())
             .ratelimiter_disabled(true)

@@ -6,7 +6,7 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use chrono::{DateTime, SubsecRound, TimeDelta, Utc};
 use modcord::config::DatabaseConfig;
-use modcord::db::{Db, Gone};
+use modcord::database::{Database, Gone};
 use modcord::model::{
     Action, ActionType, ChannelGuidelines, Exempt, Exemptions, GuildPreferences, GuildRules,
     MessageDeletion,
@@ -52,8 +52,8 @@ impl Server {
         })
     }
 
-    async fn db(&self) -> Result<Db> {
-        Db::connect(&self.config, "postgres").await
+    async fn database(&self) -> Result<Database> {
+        Database::connect(&self.config, "postgres").await
     }
 
     /// A connection outside the pool, to set up and inspect what the public API can't.
@@ -159,17 +159,18 @@ async fn empty_schema(connection: &mut PgConnection) -> Result<()> {
 }
 
 /// What onboarding does: nothing else can be written for a server before it.
-async fn set_up(db: &Db, guilds: &[u64]) -> Result<()> {
+async fn set_up(database: &Database, guilds: &[u64]) -> Result<()> {
     for &guild in guilds {
-        db.save_preferences(&GuildPreferences::new(GuildId::new(guild)))
+        database
+            .save_preferences(&GuildPreferences::new(GuildId::new(guild)))
             .await?;
     }
     Ok(())
 }
 
-async fn record(db: &Db, actions: &[&Action]) -> Result<()> {
+async fn record(database: &Database, actions: &[&Action]) -> Result<()> {
     for action in actions {
-        db.record_action(action).await?;
+        database.record_action(action).await?;
     }
     Ok(())
 }
@@ -180,10 +181,12 @@ async fn fresh_database_is_migrated_and_reconnecting_changes_nothing() -> Result
     let server = Server::start().await?;
     let guild = GuildId::new(1);
 
-    let db = server.db().await?;
-    assert_eq!(db.preferences(guild).await?, None);
-    db.save_preferences(&GuildPreferences::new(guild)).await?;
-    db.close().await;
+    let database = server.database().await?;
+    assert_eq!(database.preferences(guild).await?, None);
+    database
+        .save_preferences(&GuildPreferences::new(guild))
+        .await?;
+    database.close().await;
 
     let mut raw = server.raw().await?;
     let first = migrations(&mut raw).await?;
@@ -192,9 +195,9 @@ async fn fresh_database_is_migrated_and_reconnecting_changes_nothing() -> Result
     assert!(!exists(&mut raw, "databasechangelog").await?);
     assert!(!exists(&mut raw, "ai_log").await?);
 
-    let db = server.db().await?;
+    let database = server.database().await?;
     assert_eq!(
-        db.preferences(guild).await?,
+        database.preferences(guild).await?,
         Some(GuildPreferences::new(guild))
     );
     assert_eq!(migrations(&mut raw).await?, first);
@@ -208,11 +211,11 @@ async fn takes_over_a_database_liquibase_left_at_v21() -> Result<()> {
     let mut raw = server.raw().await?;
     let bookkeeping = liquibase_bookkeeping(&mut raw).await?;
 
-    let db = server.db().await?;
+    let database = server.database().await?;
 
     let guild = GuildId::new(111);
     assert_eq!(
-        db.preferences(guild).await?,
+        database.preferences(guild).await?,
         Some(GuildPreferences {
             ai_enabled: false,
             audit_log_channel_id: Some(ChannelId::new(222)),
@@ -220,7 +223,7 @@ async fn takes_over_a_database_liquibase_left_at_v21() -> Result<()> {
             ..GuildPreferences::new(guild)
         })
     );
-    let ban = db
+    let ban = database
         .action(FIXTURE_ACTION)
         .await?
         .expect("the ban survives the takeover");
@@ -240,10 +243,10 @@ async fn takes_over_a_database_liquibase_left_at_v21() -> Result<()> {
     assert!(!exists(&mut raw, "ai_log").await?);
     assert_eq!(liquibase_bookkeeping(&mut raw).await?, bookkeeping);
 
-    db.close().await;
-    let db = server.db().await?;
+    database.close().await;
+    let database = server.database().await?;
     assert_eq!(migrations(&mut raw).await?, applied);
-    assert_eq!(db.action(FIXTURE_ACTION).await?, Some(ban));
+    assert_eq!(database.action(FIXTURE_ACTION).await?, Some(ban));
     assert_eq!(liquibase_bookkeeping(&mut raw).await?, bookkeeping);
     Ok(())
 }
@@ -265,20 +268,21 @@ async fn takes_over_a_fully_migrated_database_without_running_anything() -> Resu
     .await?;
     let bookkeeping = liquibase_bookkeeping(&mut raw).await?;
 
-    let db = server.db().await?;
+    let database = server.database().await?;
 
     let applied = migrations(&mut raw).await?;
     assert_eq!(applied.iter().map(|m| m.0).collect::<Vec<_>>(), VERSIONS);
     assert!(applied.iter().all(|m| m.1 == -1), "{applied:?}");
     assert_eq!(liquibase_bookkeeping(&mut raw).await?, bookkeeping);
-    assert!(db.action(FIXTURE_ACTION).await?.is_some());
+    assert!(database.action(FIXTURE_ACTION).await?.is_some());
     assert!(
-        db.preferences(GuildId::new(111))
+        database
+            .preferences(GuildId::new(111))
             .await?
             .is_some_and(|preferences| preferences.remove_on_delete)
     );
     // The adopted schema is usable for writes, not only reads.
-    record(&db, &[&action(111, 5, ActionType::Warn)]).await?;
+    record(&database, &[&action(111, 5, ActionType::Warn)]).await?;
     Ok(())
 }
 
@@ -294,7 +298,7 @@ async fn a_takeover_whose_pending_migration_fails_changes_nothing() -> Result<()
     let before = columns(&mut raw).await?;
     let bookkeeping = liquibase_bookkeeping(&mut raw).await?;
 
-    let Err(error) = server.db().await else {
+    let Err(error) = server.database().await else {
         panic!("v23 should have failed");
     };
     assert!(
@@ -308,9 +312,9 @@ async fn a_takeover_whose_pending_migration_fails_changes_nothing() -> Result<()
     sqlx::raw_sql("DROP VIEW ai_log_readers")
         .execute(&mut raw)
         .await?;
-    let db = server.db().await?;
+    let database = server.database().await?;
     assert_eq!(migrations(&mut raw).await?.len(), VERSIONS.len());
-    assert!(db.action(FIXTURE_ACTION).await?.is_some());
+    assert!(database.action(FIXTURE_ACTION).await?.is_some());
     Ok(())
 }
 
@@ -318,9 +322,9 @@ async fn a_takeover_whose_pending_migration_fails_changes_nothing() -> Result<()
 #[ignore = "needs Docker"]
 async fn takes_over_from_any_liquibase_version_keeping_the_data() -> Result<()> {
     let server = Server::start().await?;
-    let db = server.db().await?;
+    let database = server.database().await?;
     let fresh = columns(&mut server.raw().await?).await?;
-    db.close().await;
+    database.close().await;
     let migrator = sqlx::migrate!();
 
     for latest in VERSIONS {
@@ -348,8 +352,8 @@ async fn takes_over_from_any_liquibase_version_keeping_the_data() -> Result<()> 
             record_changelog(&mut raw, migration.version).await?;
         }
 
-        let db = server
-            .db()
+        let database = server
+            .database()
             .await
             .with_context(|| format!("taking over from v{latest}"))?;
 
@@ -363,10 +367,13 @@ async fn takes_over_from_any_liquibase_version_keeping_the_data() -> Result<()> 
             );
         }
         assert_eq!(columns(&mut raw).await?, fresh, "from v{latest}");
-        let ban = db.action(FIXTURE_ACTION).await?.expect("the ban is kept");
+        let ban = database
+            .action(FIXTURE_ACTION)
+            .await?
+            .expect("the ban is kept");
         assert_eq!(ban.moderator_id, UserId::new(333), "from v{latest}");
         assert_eq!(ban.deletions, [deletion(5, 6)]);
-        db.close().await;
+        database.close().await;
     }
     Ok(())
 }
@@ -401,9 +408,9 @@ async fn an_empty_sqlx_table_does_not_block_the_takeover() -> Result<()> {
     let mut raw = server.raw().await?;
     raw.ensure_migrations_table("_sqlx_migrations").await?;
 
-    let db = server.db().await?;
+    let database = server.database().await?;
     assert_eq!(migrations(&mut raw).await?.len(), VERSIONS.len());
-    assert!(db.action(FIXTURE_ACTION).await?.is_some());
+    assert!(database.action(FIXTURE_ACTION).await?.is_some());
     Ok(())
 }
 
@@ -411,7 +418,7 @@ async fn an_empty_sqlx_table_does_not_block_the_takeover() -> Result<()> {
 #[ignore = "needs Docker"]
 async fn two_instances_can_take_over_at_the_same_time() -> Result<()> {
     let server = Server::with_sql(LIQUIBASE_V21).await?;
-    let (first, second) = tokio::join!(server.db(), server.db());
+    let (first, second) = tokio::join!(server.database(), server.database());
     first?;
     second?;
     assert_eq!(
@@ -475,7 +482,7 @@ async fn refuses_histories_it_does_not_understand_and_changes_nothing() -> Resul
             None
         };
 
-        let Err(error) = server.db().await else {
+        let Err(error) = server.database().await else {
             panic!("{name}: the takeover should have been refused");
         };
         let error = format!("{error:#}");
@@ -499,7 +506,7 @@ async fn refuses_histories_it_does_not_understand_and_changes_nothing() -> Resul
 #[ignore = "needs Docker"]
 async fn tolerates_migrations_from_a_newer_release_but_not_edited_ones() -> Result<()> {
     let server = Server::start().await?;
-    server.db().await?.close().await;
+    server.database().await?.close().await;
     let mut raw = server.raw().await?;
 
     sqlx::raw_sql(
@@ -508,12 +515,12 @@ async fn tolerates_migrations_from_a_newer_release_but_not_edited_ones() -> Resu
     )
     .execute(&mut raw)
     .await?;
-    server.db().await?.close().await;
+    server.database().await?.close().await;
 
     sqlx::raw_sql("UPDATE _sqlx_migrations SET checksum = '\\x00' WHERE version = 1")
         .execute(&mut raw)
         .await?;
-    let Err(error) = server.db().await else {
+    let Err(error) = server.database().await else {
         panic!("an edited migration should be refused");
     };
     assert!(format!("{error:#}").contains("modified"), "{error:#}");
@@ -524,7 +531,7 @@ async fn tolerates_migrations_from_a_newer_release_but_not_edited_ones() -> Resu
 #[ignore = "needs Docker"]
 async fn a_failed_connection_names_the_database_but_not_the_password() -> Result<()> {
     let server = Server::start().await?;
-    let Err(error) = Db::connect(&server.config, "not-the-password").await else {
+    let Err(error) = Database::connect(&server.config, "not-the-password").await else {
         panic!("the password is wrong");
     };
     let error = format!("{error:#}");
@@ -541,15 +548,16 @@ async fn a_failed_connection_names_the_database_but_not_the_password() -> Result
 #[ignore = "needs Docker"]
 async fn preferences_round_trip_and_default_rows_match_the_model() -> Result<()> {
     let server = Server::start().await?;
-    let db = server.db().await?;
+    let database = server.database().await?;
     // Ids use all 64 bits, while the columns are signed.
     let guild = GuildId::new(u64::MAX - 1);
 
-    db.add_exemption(guild, Exempt::User(UserId::new(1)))
+    database
+        .add_exemption(guild, Exempt::User(UserId::new(1)))
         .await?;
     // The row created on demand must agree with what the code calls the defaults.
     assert_eq!(
-        db.preferences(guild).await?,
+        database.preferences(guild).await?,
         Some(GuildPreferences::new(guild))
     );
 
@@ -566,12 +574,14 @@ async fn preferences_round_trip_and_default_rows_match_the_model() -> Result<()>
         remove_on_delete: true,
         appeals_enabled: false,
     };
-    db.save_preferences(&changed).await?;
-    assert_eq!(db.preferences(guild).await?, Some(changed));
+    database.save_preferences(&changed).await?;
+    assert_eq!(database.preferences(guild).await?, Some(changed));
 
-    db.save_preferences(&GuildPreferences::new(guild)).await?;
+    database
+        .save_preferences(&GuildPreferences::new(guild))
+        .await?;
     assert_eq!(
-        db.preferences(guild).await?,
+        database.preferences(guild).await?,
         Some(GuildPreferences::new(guild))
     );
     Ok(())
@@ -581,40 +591,45 @@ async fn preferences_round_trip_and_default_rows_match_the_model() -> Result<()>
 #[ignore = "needs Docker"]
 async fn rules_and_guidelines_are_replaced_per_server_and_channel() -> Result<()> {
     let server = Server::start().await?;
-    let db = server.db().await?;
+    let database = server.database().await?;
     let (guild, channel) = (GuildId::new(1), ChannelId::new(2));
-    set_up(&db, &[1]).await?;
+    set_up(&database, &[1]).await?;
 
-    assert_eq!(db.guild_rules(guild).await?, None);
-    assert_eq!(db.channel_guidelines(guild, channel).await?, None);
+    assert_eq!(database.guild_rules(guild).await?, None);
+    assert_eq!(database.channel_guidelines(guild, channel).await?, None);
 
     let mut rules = GuildRules {
         guild_id: guild,
         rules_channel_id: Some(ChannelId::new(3)),
         rules_text: Some("Be kind.".into()),
     };
-    db.save_guild_rules(&rules).await?;
-    assert_eq!(db.guild_rules(guild).await?.as_ref(), Some(&rules));
+    database.save_guild_rules(&rules).await?;
+    assert_eq!(database.guild_rules(guild).await?.as_ref(), Some(&rules));
     rules.rules_channel_id = None;
     rules.rules_text = None;
-    db.save_guild_rules(&rules).await?;
-    assert_eq!(db.guild_rules(guild).await?, Some(rules));
+    database.save_guild_rules(&rules).await?;
+    assert_eq!(database.guild_rules(guild).await?, Some(rules));
 
     let mut guidelines = ChannelGuidelines {
         guild_id: guild,
         channel_id: channel,
         text: Some("Art only; 'quotes' and \u{1f3a8} survive".into()),
     };
-    db.save_channel_guidelines(&guidelines).await?;
+    database.save_channel_guidelines(&guidelines).await?;
     assert_eq!(
-        db.channel_guidelines(guild, channel).await?.as_ref(),
+        database.channel_guidelines(guild, channel).await?.as_ref(),
         Some(&guidelines)
     );
-    assert_eq!(db.channel_guidelines(guild, ChannelId::new(4)).await?, None);
-    guidelines.text = None;
-    db.save_channel_guidelines(&guidelines).await?;
     assert_eq!(
-        db.channel_guidelines(guild, channel).await?,
+        database
+            .channel_guidelines(guild, ChannelId::new(4))
+            .await?,
+        None
+    );
+    guidelines.text = None;
+    database.save_channel_guidelines(&guidelines).await?;
+    assert_eq!(
+        database.channel_guidelines(guild, channel).await?,
         Some(guidelines)
     );
     Ok(())
@@ -624,7 +639,7 @@ async fn rules_and_guidelines_are_replaced_per_server_and_channel() -> Result<()
 #[ignore = "needs Docker"]
 async fn exemptions_are_kept_per_server_without_duplicates() -> Result<()> {
     let server = Server::start().await?;
-    let db = server.db().await?;
+    let database = server.database().await?;
     let (guild, other) = (GuildId::new(1), GuildId::new(2));
     let targets = [
         Exempt::User(UserId::new(10)),
@@ -633,14 +648,16 @@ async fn exemptions_are_kept_per_server_without_duplicates() -> Result<()> {
     ];
 
     for target in targets.into_iter().chain(targets) {
-        db.add_exemption(guild, target).await?;
+        database.add_exemption(guild, target).await?;
     }
-    db.add_exemption(guild, Exempt::User(UserId::new(11)))
+    database
+        .add_exemption(guild, Exempt::User(UserId::new(11)))
         .await?;
-    db.add_exemption(other, Exempt::User(UserId::new(12)))
+    database
+        .add_exemption(other, Exempt::User(UserId::new(12)))
         .await?;
     assert_eq!(
-        db.exemptions(guild).await?,
+        database.exemptions(guild).await?,
         Exemptions {
             users: vec![UserId::new(10), UserId::new(11)],
             roles: vec![RoleId::new(10)],
@@ -649,14 +666,14 @@ async fn exemptions_are_kept_per_server_without_duplicates() -> Result<()> {
     );
 
     // The same number as a role or channel must not be removed along with the user.
-    db.remove_exemption(guild, targets[0]).await?;
-    db.remove_exemption(guild, targets[0]).await?;
-    db.remove_exemption(other, targets[1]).await?;
-    let left = db.exemptions(guild).await?;
+    database.remove_exemption(guild, targets[0]).await?;
+    database.remove_exemption(guild, targets[0]).await?;
+    database.remove_exemption(other, targets[1]).await?;
+    let left = database.exemptions(guild).await?;
     assert_eq!(left.users, [UserId::new(11)]);
     assert_eq!(left.roles, [RoleId::new(10)]);
     assert_eq!(left.channels, [ChannelId::new(10)]);
-    assert_eq!(db.exemptions(other).await?.users, [UserId::new(12)]);
+    assert_eq!(database.exemptions(other).await?.users, [UserId::new(12)]);
     Ok(())
 }
 
@@ -664,9 +681,9 @@ async fn exemptions_are_kept_per_server_without_duplicates() -> Result<()> {
 #[ignore = "needs Docker"]
 async fn actions_are_recorded_with_their_deletions_and_filtered() -> Result<()> {
     let server = Server::start().await?;
-    let db = server.db().await?;
+    let database = server.database().await?;
     let (guild, member) = (GuildId::new(1), UserId::new(2));
-    set_up(&db, &[1, 8]).await?;
+    set_up(&database, &[1, 8]).await?;
 
     let mut old_warn = action(1, 2, ActionType::Warn);
     old_warn.created_at = days_ago(40);
@@ -686,29 +703,34 @@ async fn actions_are_recorded_with_their_deletions_and_filtered() -> Result<()> 
     // A model may name the same message twice.
     elsewhere.deletions = vec![deletion(7, 200), deletion(7, 200)];
     record(
-        &db,
+        &database,
         &[
             &old_warn, &timeout, &nothing, &reversed, &neighbour, &elsewhere,
         ],
     )
     .await?;
-    db.record_reversal(reversed.id, "mistake").await?;
-    db.record_reversal(reversed.id, "still a mistake").await?;
+    database.record_reversal(reversed.id, "mistake").await?;
+    database
+        .record_reversal(reversed.id, "still a mistake")
+        .await?;
 
-    assert_eq!(db.action(timeout.id).await?, Some(timeout.clone()));
-    assert_eq!(db.action(neighbour.id).await?, Some(neighbour.clone()));
-    assert_eq!(db.action(Uuid::new_v4()).await?, None);
+    assert_eq!(database.action(timeout.id).await?, Some(timeout.clone()));
     assert_eq!(
-        db.action(elsewhere.id).await?.map(|a| a.deletions),
+        database.action(neighbour.id).await?,
+        Some(neighbour.clone())
+    );
+    assert_eq!(database.action(Uuid::new_v4()).await?, None);
+    assert_eq!(
+        database.action(elsewhere.id).await?.map(|a| a.deletions),
         Some(vec![deletion(7, 200)])
     );
 
     assert_eq!(
-        ids(&db.actions_for_member(guild, member).await?),
+        ids(&database.actions_for_member(guild, member).await?),
         [reversed.id, nothing.id, timeout.id, old_warn.id]
     );
     assert_eq!(
-        ids(&db.actions_for_user(member).await?),
+        ids(&database.actions_for_user(member).await?),
         [
             elsewhere.id,
             reversed.id,
@@ -717,18 +739,21 @@ async fn actions_are_recorded_with_their_deletions_and_filtered() -> Result<()> 
             old_warn.id
         ]
     );
-    let recent = db.recent_actions(guild, 10).await?;
+    let recent = database.recent_actions(guild, 10).await?;
     assert_eq!(ids(&recent), [neighbour.id, timeout.id, old_warn.id]);
     assert_eq!(recent[1].deletions, timeout.deletions);
-    assert_eq!(ids(&db.recent_actions(guild, 1).await?), [neighbour.id]);
     assert_eq!(
-        ids(&db
+        ids(&database.recent_actions(guild, 1).await?),
+        [neighbour.id]
+    );
+    assert_eq!(
+        ids(&database
             .recent_actions_for_member(guild, member, days_ago(30))
             .await?),
         [timeout.id]
     );
     assert_eq!(
-        ids(&db
+        ids(&database
             .recent_actions_for_member(guild, member, old_warn.created_at)
             .await?),
         [timeout.id, old_warn.id]
@@ -737,11 +762,12 @@ async fn actions_are_recorded_with_their_deletions_and_filtered() -> Result<()> 
     // A failed write leaves no half-recorded action behind.
     let mut duplicate = old_warn.clone();
     duplicate.deletions = vec![deletion(5, 999)];
-    let error = db.record_action(&duplicate).await.unwrap_err();
+    let error = database.record_action(&duplicate).await.unwrap_err();
     assert!(!error.is::<Gone>(), "{error:#}");
-    assert_eq!(db.action(old_warn.id).await?, Some(old_warn));
+    assert_eq!(database.action(old_warn.id).await?, Some(old_warn));
     assert!(
-        db.record_reversal(Uuid::new_v4(), "no such action")
+        database
+            .record_reversal(Uuid::new_v4(), "no such action")
             .await
             .is_err()
     );
@@ -752,8 +778,8 @@ async fn actions_are_recorded_with_their_deletions_and_filtered() -> Result<()> 
 #[ignore = "needs Docker"]
 async fn expired_bans_leave_alone_users_who_are_still_banned() -> Result<()> {
     let server = Server::start().await?;
-    let db = server.db().await?;
-    set_up(&db, &[1, 2]).await?;
+    let database = server.database().await?;
+    set_up(&database, &[1, 2]).await?;
     let ban = |user: u64, age_hours: i64, seconds: i64| {
         let mut ban = action(1, user, ActionType::Ban);
         ban.created_at = hours_ago(age_hours);
@@ -786,7 +812,7 @@ async fn expired_bans_leave_alone_users_who_are_still_banned() -> Result<()> {
     kick.kind = ActionType::Kick;
 
     record(
-        &db,
+        &database,
         &[
             &due,
             &permanent,
@@ -808,11 +834,13 @@ async fn expired_bans_leave_alone_users_who_are_still_banned() -> Result<()> {
         ],
     )
     .await?;
-    db.record_reversal(lifted.id, "expired").await?;
-    db.record_reversal(retracted.id, "rolled back").await?;
+    database.record_reversal(lifted.id, "expired").await?;
+    database
+        .record_reversal(retracted.id, "rolled back")
+        .await?;
 
     assert_eq!(
-        ids(&db.expired_bans().await?),
+        ids(&database.expired_bans().await?),
         [retried.id, first.id, second.id, local.id, due.id]
     );
     Ok(())
@@ -822,29 +850,42 @@ async fn expired_bans_leave_alone_users_who_are_still_banned() -> Result<()> {
 #[ignore = "needs Docker"]
 async fn appeals_are_listed_until_closed_or_reversed() -> Result<()> {
     let server = Server::start().await?;
-    let db = server.db().await?;
+    let database = server.database().await?;
     let (guild, other) = (GuildId::new(1), GuildId::new(2));
     let (alice, bob) = (UserId::new(10), UserId::new(11));
-    set_up(&db, &[1, 2]).await?;
+    set_up(&database, &[1, 2]).await?;
 
     let mut first = action(1, 10, ActionType::Timeout);
     first.deletions = vec![deletion(3, 4)];
     let second = action(1, 11, ActionType::Kick);
     let undone = action(1, 10, ActionType::Ban);
     let elsewhere = action(2, 10, ActionType::Ban);
-    record(&db, &[&first, &second, &undone, &elsewhere]).await?;
+    record(&database, &[&first, &second, &undone, &elsewhere]).await?;
 
     let by_alice = stored(
-        db.create_appeal(guild, alice, first.id, "it was a joke")
+        database
+            .create_appeal(guild, alice, first.id, "it was a joke")
             .await?,
     );
-    let by_bob = stored(db.create_appeal(guild, bob, second.id, "sorry").await?);
-    let moot = stored(db.create_appeal(guild, alice, undone.id, "please").await?);
-    let abroad = stored(db.create_appeal(other, alice, elsewhere.id, "hm").await?);
+    let by_bob = stored(
+        database
+            .create_appeal(guild, bob, second.id, "sorry")
+            .await?,
+    );
+    let moot = stored(
+        database
+            .create_appeal(guild, alice, undone.id, "please")
+            .await?,
+    );
+    let abroad = stored(
+        database
+            .create_appeal(other, alice, elsewhere.id, "hm")
+            .await?,
+    );
     // Reversing the action closes the appeal about it, so it is no longer listed.
-    db.record_reversal(undone.id, "rolled back").await?;
+    database.record_reversal(undone.id, "rolled back").await?;
 
-    let open = db.open_appeals(guild).await?;
+    let open = database.open_appeals(guild).await?;
     assert_eq!(
         open.iter().map(|a| a.id).collect::<Vec<_>>(),
         [by_alice, by_bob]
@@ -853,30 +894,39 @@ async fn appeals_are_listed_until_closed_or_reversed() -> Result<()> {
     assert_eq!(open[0].guild_id, guild);
     assert_eq!(open[0].reason, "it was a joke");
     assert_eq!(open[0].action, first);
-    let bobs = db.open_appeals_for_member(guild, bob).await?;
+    let bobs = database.open_appeals_for_member(guild, bob).await?;
     assert_eq!(bobs.iter().map(|a| a.id).collect::<Vec<_>>(), [by_bob]);
 
     assert_eq!(
-        db.appealed_action_ids(alice, Some(guild)).await?,
+        database.appealed_action_ids(alice, Some(guild)).await?,
         [first.id].into()
     );
     assert_eq!(
-        db.appealed_action_ids(alice, None).await?,
+        database.appealed_action_ids(alice, None).await?,
         [first.id, elsewhere.id].into()
     );
 
     // Appeals are only visible to, and closable by, their own server.
-    assert_eq!(db.appeal(guild, abroad).await?, None);
-    assert!(!db.close_appeal(guild, abroad, "no").await?);
-    assert!(db.close_appeal(guild, by_alice, "denied").await?);
-    assert!(!db.close_appeal(guild, by_alice, "denied again").await?);
-    assert!(!db.close_appeal(guild, Uuid::new_v4(), "?").await?);
+    assert_eq!(database.appeal(guild, abroad).await?, None);
+    assert!(!database.close_appeal(guild, abroad, "no").await?);
+    assert!(database.close_appeal(guild, by_alice, "denied").await?);
+    assert!(
+        !database
+            .close_appeal(guild, by_alice, "denied again")
+            .await?
+    );
+    assert!(!database.close_appeal(guild, Uuid::new_v4(), "?").await?);
 
-    assert_eq!(db.open_appeals(guild).await?.len(), 1);
+    assert_eq!(database.open_appeals(guild).await?.len(), 1);
     // A closed or moot appeal can still be looked up.
-    assert!(db.appeal(guild, by_alice).await?.is_some());
-    assert!(db.appeal(guild, moot).await?.is_some());
-    assert!(db.appealed_action_ids(alice, Some(guild)).await?.is_empty());
+    assert!(database.appeal(guild, by_alice).await?.is_some());
+    assert!(database.appeal(guild, moot).await?.is_some());
+    assert!(
+        database
+            .appealed_action_ids(alice, Some(guild))
+            .await?
+            .is_empty()
+    );
     Ok(())
 }
 
@@ -889,22 +939,31 @@ fn stored(appeal: Option<Uuid>) -> Uuid {
 #[ignore = "needs Docker"]
 async fn a_reversed_action_takes_no_new_appeals_and_closes_the_open_ones() -> Result<()> {
     let server = Server::start().await?;
-    let db = server.db().await?;
+    let database = server.database().await?;
     let (guild, alice) = (GuildId::new(1), UserId::new(10));
-    set_up(&db, &[1]).await?;
+    set_up(&database, &[1]).await?;
     let ban = action(1, 10, ActionType::Ban);
-    record(&db, &[&ban]).await?;
-    let open = stored(db.create_appeal(guild, alice, ban.id, "first").await?);
+    record(&database, &[&ban]).await?;
+    let open = stored(
+        database
+            .create_appeal(guild, alice, ban.id, "first")
+            .await?,
+    );
 
-    db.record_reversal(ban.id, "rolled back").await?;
+    database.record_reversal(ban.id, "rolled back").await?;
 
-    assert!(db.action_reversed(ban.id).await?);
-    assert!(db.open_appeals(guild).await?.is_empty());
-    assert_eq!(db.create_appeal(guild, alice, ban.id, "again").await?, None);
+    assert!(database.action_reversed(ban.id).await?);
+    assert!(database.open_appeals(guild).await?.is_empty());
+    assert_eq!(
+        database
+            .create_appeal(guild, alice, ban.id, "again")
+            .await?,
+        None
+    );
     // Nothing was stored for the refused appeal.
-    assert!(db.appeal(guild, open).await?.is_some());
+    assert!(database.appeal(guild, open).await?.is_some());
     // The appeal was closed by the reversal, so there is nothing left for an admin to close.
-    assert!(!db.close_appeal(guild, open, "late").await?);
+    assert!(!database.close_appeal(guild, open, "late").await?);
     Ok(())
 }
 
@@ -912,18 +971,22 @@ async fn a_reversed_action_takes_no_new_appeals_and_closes_the_open_ones() -> Re
 #[ignore = "needs Docker"]
 async fn a_closed_appeal_can_be_opened_again_once() -> Result<()> {
     let server = Server::start().await?;
-    let db = server.db().await?;
+    let database = server.database().await?;
     let (guild, alice) = (GuildId::new(1), UserId::new(10));
-    set_up(&db, &[1]).await?;
+    set_up(&database, &[1]).await?;
     let ban = action(1, 10, ActionType::Kick);
-    record(&db, &[&ban]).await?;
-    let appeal = stored(db.create_appeal(guild, alice, ban.id, "sorry").await?);
+    record(&database, &[&ban]).await?;
+    let appeal = stored(
+        database
+            .create_appeal(guild, alice, ban.id, "sorry")
+            .await?,
+    );
 
-    assert!(db.close_appeal(guild, appeal, "accepted").await?);
-    assert!(!db.reopen_appeal(guild, Uuid::new_v4()).await?);
-    assert!(db.reopen_appeal(guild, appeal).await?);
-    assert!(!db.reopen_appeal(guild, appeal).await?);
-    assert_eq!(db.open_appeals(guild).await?.len(), 1);
+    assert!(database.close_appeal(guild, appeal, "accepted").await?);
+    assert!(!database.reopen_appeal(guild, Uuid::new_v4()).await?);
+    assert!(database.reopen_appeal(guild, appeal).await?);
+    assert!(!database.reopen_appeal(guild, appeal).await?);
+    assert_eq!(database.open_appeals(guild).await?.len(), 1);
     Ok(())
 }
 
@@ -931,9 +994,9 @@ async fn a_closed_appeal_can_be_opened_again_once() -> Result<()> {
 #[ignore = "needs Docker"]
 async fn retention_purges_only_what_is_old_and_finished() -> Result<()> {
     let server = Server::start().await?;
-    let db = server.db().await?;
+    let database = server.database().await?;
     let (guild, user) = (GuildId::new(1), UserId::new(2));
-    set_up(&db, &[1]).await?;
+    set_up(&database, &[1]).await?;
     let aged = |kind: ActionType, age_days: i64, ban_secs: i64| {
         let mut aged = action(1, 2, kind);
         aged.created_at = days_ago(age_days);
@@ -952,7 +1015,7 @@ async fn retention_purges_only_what_is_old_and_finished() -> Result<()> {
     let old_settled = aged(ActionType::Kick, 400, 0);
     let young = aged(ActionType::Warn, 300, 0);
     record(
-        &db,
+        &database,
         &[
             &old_warn,
             &old_permanent,
@@ -965,20 +1028,22 @@ async fn retention_purges_only_what_is_old_and_finished() -> Result<()> {
         ],
     )
     .await?;
-    db.record_reversal(old_warn.id, "undone").await?;
-    db.create_appeal(guild, user, old_appealed.id, "pending")
+    database.record_reversal(old_warn.id, "undone").await?;
+    database
+        .create_appeal(guild, user, old_appealed.id, "pending")
         .await?;
     let settled = stored(
-        db.create_appeal(guild, user, old_settled.id, "resolved")
+        database
+            .create_appeal(guild, user, old_settled.id, "resolved")
             .await?,
     );
-    db.close_appeal(guild, settled, "done").await?;
+    database.close_appeal(guild, settled, "done").await?;
 
-    assert!(db.purge_old_actions(0).await.is_err());
-    assert_eq!(db.purge_old_actions(365).await?, 4);
-    assert_eq!(db.purge_old_actions(365).await?, 0);
+    assert!(database.purge_old_actions(0).await.is_err());
+    assert_eq!(database.purge_old_actions(365).await?, 4);
+    assert_eq!(database.purge_old_actions(365).await?, 0);
 
-    let mut kept = ids(&db.actions_for_member(guild, user).await?);
+    let mut kept = ids(&database.actions_for_member(guild, user).await?);
     kept.sort();
     let mut expected = vec![old_running.id, old_absurd.id, old_appealed.id, young.id];
     expected.sort();
@@ -1001,24 +1066,28 @@ async fn retention_purges_only_what_is_old_and_finished() -> Result<()> {
 #[ignore = "needs Docker"]
 async fn old_resolved_appeals_lose_their_text_only() -> Result<()> {
     let server = Server::start().await?;
-    let db = server.db().await?;
+    let database = server.database().await?;
     let (guild, user) = (GuildId::new(1), UserId::new(2));
-    set_up(&db, &[1]).await?;
+    set_up(&database, &[1]).await?;
 
     let mut appeals = Vec::new();
     for _ in 0..3 {
         let kick = action(1, 2, ActionType::Kick);
-        record(&db, &[&kick]).await?;
+        record(&database, &[&kick]).await?;
         appeals.push(stored(
-            db.create_appeal(guild, user, kick.id, "my story").await?,
+            database
+                .create_appeal(guild, user, kick.id, "my story")
+                .await?,
         ));
     }
     let [long_resolved, just_resolved, open] = appeals[..] else {
         panic!("three appeals were created");
     };
-    db.close_appeal(guild, long_resolved, "moderator note")
+    database
+        .close_appeal(guild, long_resolved, "moderator note")
         .await?;
-    db.close_appeal(guild, just_resolved, "moderator note")
+    database
+        .close_appeal(guild, just_resolved, "moderator note")
         .await?;
     let mut raw = server.raw().await?;
     sqlx::query(
@@ -1034,9 +1103,9 @@ async fn old_resolved_appeals_lose_their_text_only() -> Result<()> {
         .execute(&mut raw)
         .await?;
 
-    assert!(db.redact_old_appeals(0).await.is_err());
-    assert_eq!(db.redact_old_appeals(90).await?, 1);
-    assert_eq!(db.redact_old_appeals(90).await?, 0);
+    assert!(database.redact_old_appeals(0).await.is_err());
+    assert_eq!(database.redact_old_appeals(90).await?, 1);
+    assert_eq!(database.redact_old_appeals(90).await?, 0);
 
     for (appeal, reason, note) in [
         (long_resolved, "", None),
@@ -1058,35 +1127,39 @@ async fn old_resolved_appeals_lose_their_text_only() -> Result<()> {
 #[ignore = "needs Docker"]
 async fn purging_a_server_removes_everything_of_it_and_nothing_else() -> Result<()> {
     let server = Server::start().await?;
-    let db = server.db().await?;
-    set_up(&db, &[1, 2]).await?;
+    let database = server.database().await?;
+    set_up(&database, &[1, 2]).await?;
 
     for guild in [GuildId::new(1), GuildId::new(2)] {
         let mut kick = action(guild.get(), 3, ActionType::Kick);
         kick.deletions = vec![deletion(4, 5)];
-        record(&db, &[&kick]).await?;
+        record(&database, &[&kick]).await?;
         // The appeal comes first: a reversed action takes no new appeals.
-        db.create_appeal(guild, kick.user_id, kick.id, "why")
+        database
+            .create_appeal(guild, kick.user_id, kick.id, "why")
             .await?;
-        db.record_reversal(kick.id, "undone").await?;
-        db.add_exemption(guild, Exempt::Role(RoleId::new(6)))
+        database.record_reversal(kick.id, "undone").await?;
+        database
+            .add_exemption(guild, Exempt::Role(RoleId::new(6)))
             .await?;
-        db.save_guild_rules(&GuildRules {
-            guild_id: guild,
-            rules_channel_id: None,
-            rules_text: Some("rules".into()),
-        })
-        .await?;
-        db.save_channel_guidelines(&ChannelGuidelines {
-            guild_id: guild,
-            channel_id: ChannelId::new(7),
-            text: None,
-        })
-        .await?;
+        database
+            .save_guild_rules(&GuildRules {
+                guild_id: guild,
+                rules_channel_id: None,
+                rules_text: Some("rules".into()),
+            })
+            .await?;
+        database
+            .save_channel_guidelines(&ChannelGuidelines {
+                guild_id: guild,
+                channel_id: ChannelId::new(7),
+                text: None,
+            })
+            .await?;
     }
 
-    db.purge_guild(GuildId::new(1)).await?;
-    db.purge_guild(GuildId::new(99)).await?;
+    database.purge_guild(GuildId::new(1)).await?;
+    database.purge_guild(GuildId::new(99)).await?;
 
     let mut raw = server.raw().await?;
     for table in [
@@ -1101,7 +1174,7 @@ async fn purging_a_server_removes_everything_of_it_and_nothing_else() -> Result<
     ] {
         assert_eq!(count(&mut raw, table).await?, 1, "{table}");
     }
-    assert!(db.preferences(GuildId::new(2)).await?.is_some());
+    assert!(database.preferences(GuildId::new(2)).await?.is_some());
     Ok(())
 }
 
@@ -1109,24 +1182,24 @@ async fn purging_a_server_removes_everything_of_it_and_nothing_else() -> Result<
 #[ignore = "needs Docker"]
 async fn special_users_and_health() -> Result<()> {
     let server = Server::start().await?;
-    let db = server.db().await?;
+    let database = server.database().await?;
     let user = UserId::new(5);
 
-    assert!(!db.is_special_user(user).await?);
-    db.add_special_user(user, "owner").await?;
-    db.add_special_user(user, "renamed").await?;
-    assert!(db.is_special_user(user).await?);
-    db.remove_special_user(user).await?;
-    assert!(!db.is_special_user(user).await?);
+    assert!(!database.is_special_user(user).await?);
+    database.add_special_user(user, "owner").await?;
+    database.add_special_user(user, "renamed").await?;
+    assert!(database.is_special_user(user).await?);
+    database.remove_special_user(user).await?;
+    assert!(!database.is_special_user(user).await?);
 
-    db.ping().await?;
-    let stats = db.pool_stats();
+    database.ping().await?;
+    let stats = database.pool_stats();
     assert_eq!(stats.max, 10);
     assert_eq!(stats.waiting, 0);
     assert_eq!(stats.total, stats.active + stats.idle);
 
-    db.close().await;
-    assert!(db.ping().await.is_err());
+    database.close().await;
+    assert!(database.ping().await.is_err());
     Ok(())
 }
 
@@ -1134,13 +1207,13 @@ async fn special_users_and_health() -> Result<()> {
 #[ignore = "needs Docker"]
 async fn writes_for_a_removed_server_are_refused_and_recreate_nothing() -> Result<()> {
     let server = Server::start().await?;
-    let db = server.db().await?;
+    let database = server.database().await?;
     let guild = GuildId::new(1);
-    set_up(&db, &[1]).await?;
+    set_up(&database, &[1]).await?;
     let kick = action(1, 2, ActionType::Kick);
-    record(&db, &[&kick]).await?;
+    record(&database, &[&kick]).await?;
 
-    db.purge_guild(guild).await?;
+    database.purge_guild(guild).await?;
 
     // What a model reply or a form that arrives afterwards would try to store.
     let mut late = action(1, 2, ActionType::Delete);
@@ -1156,13 +1229,20 @@ async fn writes_for_a_removed_server_are_refused_and_recreate_nothing() -> Resul
         text: None,
     };
     for error in [
-        db.record_action(&late).await.unwrap_err(),
-        db.save_guild_rules(&rules).await.unwrap_err(),
-        db.save_channel_guidelines(&guidelines).await.unwrap_err(),
-        db.create_appeal(guild, kick.user_id, kick.id, "why")
+        database.record_action(&late).await.unwrap_err(),
+        database.save_guild_rules(&rules).await.unwrap_err(),
+        database
+            .save_channel_guidelines(&guidelines)
             .await
             .unwrap_err(),
-        db.record_reversal(kick.id, "undone").await.unwrap_err(),
+        database
+            .create_appeal(guild, kick.user_id, kick.id, "why")
+            .await
+            .unwrap_err(),
+        database
+            .record_reversal(kick.id, "undone")
+            .await
+            .unwrap_err(),
     ] {
         assert!(error.is::<Gone>(), "{error:#}");
     }
@@ -1186,15 +1266,15 @@ async fn writes_for_a_removed_server_are_refused_and_recreate_nothing() -> Resul
 #[ignore = "needs Docker"]
 async fn rows_with_a_zero_id_are_left_out_of_reads() -> Result<()> {
     let server = Server::start().await?;
-    let db = server.db().await?;
+    let database = server.database().await?;
     let (guild, user) = (GuildId::new(1), UserId::new(2));
-    set_up(&db, &[1]).await?;
+    set_up(&database, &[1]).await?;
     let mut due = action(1, 2, ActionType::Ban);
     due.created_at = hours_ago(1);
     due.ban_secs = 60;
     due.deletions = vec![deletion(3, 4)];
-    record(&db, &[&due]).await?;
-    let appeal = stored(db.create_appeal(guild, user, due.id, "why").await?);
+    record(&database, &[&due]).await?;
+    let appeal = stored(database.create_appeal(guild, user, due.id, "why").await?);
 
     let mut raw = server.raw().await?;
     sqlx::raw_sql(
@@ -1211,10 +1291,13 @@ async fn rows_with_a_zero_id_are_left_out_of_reads() -> Result<()> {
     .execute(&mut raw)
     .await?;
 
-    assert_eq!(db.expired_bans().await?, std::slice::from_ref(&due));
-    assert_eq!(ids(&db.actions_for_member(guild, user).await?), [due.id]);
-    assert_eq!(ids(&db.recent_actions(guild, 10).await?), [due.id]);
-    let open = db.open_appeals(guild).await?;
+    assert_eq!(database.expired_bans().await?, std::slice::from_ref(&due));
+    assert_eq!(
+        ids(&database.actions_for_member(guild, user).await?),
+        [due.id]
+    );
+    assert_eq!(ids(&database.recent_actions(guild, 10).await?), [due.id]);
+    let open = database.open_appeals(guild).await?;
     assert_eq!(open.iter().map(|a| a.id).collect::<Vec<_>>(), [appeal]);
     assert_eq!(open[0].action, due);
     Ok(())
@@ -1224,7 +1307,7 @@ async fn rows_with_a_zero_id_are_left_out_of_reads() -> Result<()> {
 #[ignore = "needs Docker"]
 async fn closing_does_not_wait_for_ever_for_a_connection_in_use() -> Result<()> {
     let server = Server::start().await?;
-    let db = Arc::new(server.db().await?);
+    let database = Arc::new(server.database().await?);
 
     let mut blocker = server.raw().await?;
     let mut lock = blocker.begin().await?;
@@ -1232,12 +1315,12 @@ async fn closing_does_not_wait_for_ever_for_a_connection_in_use() -> Result<()> 
         .execute(&mut *lock)
         .await?;
     let stuck = tokio::spawn({
-        let db = Arc::clone(&db);
-        async move { db.guild_rules(GuildId::new(1)).await }
+        let database = Arc::clone(&database);
+        async move { database.guild_rules(GuildId::new(1)).await }
     });
-    wait_for(|| db.pool_stats().active == 1).await;
+    wait_for(|| database.pool_stats().active == 1).await;
 
-    tokio::time::timeout(Duration::from_secs(15), db.close()).await?;
+    tokio::time::timeout(Duration::from_secs(15), database.close()).await?;
     assert!(!stuck.is_finished());
 
     lock.rollback().await?;
@@ -1249,7 +1332,7 @@ async fn closing_does_not_wait_for_ever_for_a_connection_in_use() -> Result<()> 
 #[ignore = "needs Docker"]
 async fn pool_statistics_count_callers_waiting_for_a_connection() -> Result<()> {
     let server = Server::start().await?;
-    let db = Arc::new(server.db().await?);
+    let database = Arc::new(server.database().await?);
 
     let mut blocker = server.raw().await?;
     let mut lock = blocker.begin().await?;
@@ -1259,21 +1342,21 @@ async fn pool_statistics_count_callers_waiting_for_a_connection() -> Result<()> 
 
     let mut callers = tokio::task::JoinSet::new();
     for _ in 0..10 {
-        let db = Arc::clone(&db);
-        callers.spawn(async move { db.guild_rules(GuildId::new(1)).await });
+        let database = Arc::clone(&database);
+        callers.spawn(async move { database.guild_rules(GuildId::new(1)).await });
     }
-    wait_for(|| db.pool_stats().active == 10).await;
+    wait_for(|| database.pool_stats().active == 10).await;
     for _ in 0..2 {
-        let db = Arc::clone(&db);
-        callers.spawn(async move { db.guild_rules(GuildId::new(1)).await });
+        let database = Arc::clone(&database);
+        callers.spawn(async move { database.guild_rules(GuildId::new(1)).await });
     }
-    wait_for(|| db.pool_stats().waiting == 2).await;
+    wait_for(|| database.pool_stats().waiting == 2).await;
 
     lock.rollback().await?;
     while let Some(result) = callers.join_next().await {
         result??;
     }
-    assert_eq!(db.pool_stats().waiting, 0);
+    assert_eq!(database.pool_stats().waiting, 0);
     Ok(())
 }
 
@@ -1293,28 +1376,30 @@ async fn wait_for(condition: impl Fn() -> bool) {
 #[ignore = "needs Docker"]
 async fn a_setup_stores_its_channels_without_reverting_other_settings() -> Result<()> {
     let server = Server::start().await?;
-    let db = server.db().await?;
+    let database = server.database().await?;
     let guild = GuildId::new(21);
-    set_up(&db, &[21]).await?;
+    set_up(&database, &[21]).await?;
 
     let changed = GuildPreferences {
         ai_enabled: false,
         appeals_enabled: false,
         ..GuildPreferences::new(guild)
     };
-    db.save_preferences(&changed).await?;
+    database.save_preferences(&changed).await?;
 
-    db.save_setup_channels(guild, Some(ChannelId::new(3)), Some(ChannelId::new(4)))
+    database
+        .save_setup_channels(guild, Some(ChannelId::new(3)), Some(ChannelId::new(4)))
         .await?;
-    let stored = db.preferences(guild).await?.unwrap();
+    let stored = database.preferences(guild).await?.unwrap();
     assert_eq!(stored.rules_channel_id, Some(ChannelId::new(3)));
     assert_eq!(stored.audit_log_channel_id, Some(ChannelId::new(4)));
     assert!(!stored.ai_enabled);
     assert!(!stored.appeals_enabled);
 
-    db.save_setup_channels(guild, Some(ChannelId::new(9)), Some(ChannelId::new(10)))
+    database
+        .save_setup_channels(guild, Some(ChannelId::new(9)), Some(ChannelId::new(10)))
         .await?;
-    let stored = db.preferences(guild).await?.unwrap();
+    let stored = database.preferences(guild).await?.unwrap();
     assert_eq!(stored.rules_channel_id, Some(ChannelId::new(3)));
     assert_eq!(stored.audit_log_channel_id, Some(ChannelId::new(4)));
     Ok(())
@@ -1324,18 +1409,19 @@ async fn a_setup_stores_its_channels_without_reverting_other_settings() -> Resul
 #[ignore = "needs Docker"]
 async fn a_server_guidelines_listing_covers_only_that_server() -> Result<()> {
     let server = Server::start().await?;
-    let db = server.db().await?;
-    set_up(&db, &[1, 2]).await?;
+    let database = server.database().await?;
+    set_up(&database, &[1, 2]).await?;
     for (guild, channel, text) in [(1, 5, Some("art")), (1, 6, None), (2, 7, Some("other"))] {
-        db.save_channel_guidelines(&ChannelGuidelines {
-            guild_id: GuildId::new(guild),
-            channel_id: ChannelId::new(channel),
-            text: text.map(str::to_owned),
-        })
-        .await?;
+        database
+            .save_channel_guidelines(&ChannelGuidelines {
+                guild_id: GuildId::new(guild),
+                channel_id: ChannelId::new(channel),
+                text: text.map(str::to_owned),
+            })
+            .await?;
     }
 
-    let mut listed = db.guild_channel_guidelines(GuildId::new(1)).await?;
+    let mut listed = database.guild_channel_guidelines(GuildId::new(1)).await?;
     listed.sort_by_key(|guidelines| guidelines.channel_id);
     assert_eq!(
         listed,
@@ -1353,7 +1439,8 @@ async fn a_server_guidelines_listing_covers_only_that_server() -> Result<()> {
         ]
     );
     assert!(
-        db.guild_channel_guidelines(GuildId::new(3))
+        database
+            .guild_channel_guidelines(GuildId::new(3))
             .await?
             .is_empty()
     );

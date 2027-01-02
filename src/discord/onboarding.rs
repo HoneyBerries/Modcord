@@ -101,7 +101,7 @@ pub async fn setup_guild(app: &App, ctx: &Context, guild: GuildId) -> Result<Gui
     let _turn = app.onboarding.lock().await;
     let layout = load_layout(app, ctx, guild).await?;
     let mut preferences = app
-        .db
+        .database
         .preferences(guild)
         .await?
         .unwrap_or_else(|| GuildPreferences::new(guild));
@@ -141,7 +141,7 @@ pub async fn setup_guild(app: &App, ctx: &Context, guild: GuildId) -> Result<Gui
 /// Onboards `guild` if its settings have never been stored. Scheduled tasks call this first, because
 /// the rows they write refer to the server's settings.
 pub async fn ensure_guild(app: &App, ctx: &Context, guild: GuildId) -> Result<()> {
-    if app.db.preferences(guild).await?.is_some() {
+    if app.database.preferences(guild).await?.is_some() {
         return Ok(());
     }
     debug!(guild = %guild, "no settings are stored, so the server is set up");
