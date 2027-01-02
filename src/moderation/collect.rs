@@ -20,7 +20,7 @@ use serenity::model::id::{ChannelId, GuildId, MessageId, RoleId, UserId};
 use tracing::warn;
 
 use super::timed;
-use crate::ai::prompt::text_or;
+use crate::ai::prompt::{NO_CHANNEL_GUIDELINES, text_or};
 use crate::ai::{self, Batch, BatchChannel, BatchUser, ChatMessage};
 use crate::app::App;
 use crate::discord::content::{Names, add_missing_media, chat_message, is_conversation};
@@ -105,7 +105,7 @@ pub async fn build_batch(
         let stored = app.database.channel_guidelines(guild, channel).await?;
         let guidelines = text_or(
             stored.as_ref().and_then(|stored| stored.text.as_deref()),
-            &app.config.generic_channel_guidelines,
+            NO_CHANNEL_GUIDELINES,
         );
         channels.push(BatchChannel {
             id: channel,

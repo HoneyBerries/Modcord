@@ -77,6 +77,8 @@ async fn a_message_that_breaks_the_rules_gets_a_warning() -> Result<()> {
     let calls = harness.settled_mutations(mark, 3).await?;
 
     assert_eq!(lines(&calls), notice(&[]));
+    // The channel has no topic.
+    assert!(harness.model_inputs().await[0].contains("No specific guidelines."));
     assert_eq!(
         harness.stored_actions(GUILD).await?,
         [guild_action("WARN", ALICE, "spam", 0, 0)]

@@ -36,7 +36,7 @@ Optional: `DB_URL`, `DB_USERNAME` (override the database settings), `LOG_LEVEL` 
 default, DEBUG, TRACE) and `RUST_LOG` (a full tracing filter, which replaces `LOG_LEVEL`).
 
 On first start the bot writes `config/app_config.yml`, `config/system_prompt.md`,
-`config/server_rules.md`, `config/channel_guidelines.md` and `.env.example` from the copies compiled into the binary (`resources/` and `.env.example`), if they are missing.
+`config/server_rules.md` and `.env.example` from the copies compiled into the binary (`resources/` and `.env.example`), if they are missing.
 The bundled `app_config.yml` leaves the database address, username, model endpoint and model name blank.
 Existing files are never overwritten, so when a setting is added, change both `resources/app_config.yml`
 and the copy a running install already has. `config/` and `logs/` are git-ignored.
@@ -116,7 +116,8 @@ also has to stay compatible with the Java bot, or rolling back to Java stops wor
 ### Background jobs (`src/tasks.rs`)
 
 - Server rules from the rules channel, every `cache.rules_cache_refresh` seconds.
-- Channel guidelines from channel topics, every `cache.channel_guidelines_cache_refresh` seconds. (The
+- Channel guidelines from channel topics, every `cache.channel_guidelines_cache_refresh` seconds. A channel
+  without a topic gets the constant `ai::prompt::NO_CHANNEL_GUIDELINES` in the model request. (The
   Java bot wired these two intervals the other way round; the Rust bot uses each for its own job.)
 - Unban watcher, every 60 seconds: lifts expired temporary bans, only for servers the bot is in.
 - Retention purge: first run after a minute, then daily, using `retention.actions_days` and

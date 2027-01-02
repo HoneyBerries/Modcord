@@ -17,12 +17,10 @@ use url::Url;
 pub const CONFIG_FILE: &str = "config/app_config.yml";
 pub const SYSTEM_PROMPT_FILE: &str = "config/system_prompt.md";
 pub const SERVER_RULES_FILE: &str = "config/server_rules.md";
-pub const CHANNEL_GUIDELINES_FILE: &str = "config/channel_guidelines.md";
 
 const DEFAULT_CONFIG: &str = include_str!("../resources/app_config.yml");
 const DEFAULT_SYSTEM_PROMPT: &str = include_str!("../resources/system_prompt.md");
 const DEFAULT_SERVER_RULES: &str = include_str!("../resources/server_rules.md");
-const DEFAULT_CHANNEL_GUIDELINES: &str = include_str!("../resources/channel_guidelines.md");
 const ENV_EXAMPLE: &str = include_str!("../.env.example");
 
 const DEFAULT_QUEUE_SIZE: i64 = 1000;
@@ -45,31 +43,17 @@ pub fn create_missing_files(base: &Path) -> Result<()> {
         write_if_missing(&base.join(path), contents)?;
     }
 
-    // These two used to be keys in the configuration file. An install that still has them keeps
-    // its wording: it seeds the new file.
-    let old = fs::read_to_string(base.join(CONFIG_FILE))
+    // The default rules used to be a key in the configuration file. An install that still has it
+    // keeps its wording: it seeds the new file.
+    let previous = fs::read_to_string(base.join(CONFIG_FILE))
         .ok()
-        .and_then(|yaml| yaml_source(without_bom(&yaml)).ok());
-    for (path, key, default) in [
-        (
-            SERVER_RULES_FILE,
-            "generic_server_rules",
-            DEFAULT_SERVER_RULES,
-        ),
-        (
-            CHANNEL_GUIDELINES_FILE,
-            "generic_channel_guidelines",
-            DEFAULT_CHANNEL_GUIDELINES,
-        ),
-    ] {
-        let previous = old.as_ref().and_then(|old| old.get_string(key).ok());
-        let contents = previous
-            .as_deref()
-            .filter(|text| !text.trim().is_empty())
-            .unwrap_or(default);
-        write_if_missing(&base.join(path), contents)?;
-    }
-    Ok(())
+        .and_then(|yaml| yaml_source(without_bom(&yaml)).ok())
+        .and_then(|old| old.get_string("generic_server_rules").ok());
+    let rules = previous
+        .as_deref()
+        .filter(|text| !text.trim().is_empty())
+        .unwrap_or(DEFAULT_SERVER_RULES);
+    write_if_missing(&base.join(SERVER_RULES_FILE), rules)
 }
 
 fn write_if_missing(path: &Path, contents: &str) -> Result<()> {
@@ -219,8 +203,6 @@ pub struct Config {
     pub ai: AiConfig,
     /// Read from `config/server_rules.md`. Used for servers without rules of their own.
     pub generic_server_rules: String,
-    /// Read from `config/channel_guidelines.md`. Used for channels without guidelines of their own.
-    pub generic_channel_guidelines: String,
     /// The template read from `config/system_prompt.md`.
     pub system_prompt: String,
 }
@@ -229,7 +211,6 @@ pub struct Config {
 struct Texts {
     system_prompt: String,
     server_rules: String,
-    channel_guidelines: String,
 }
 
 #[derive(Debug, Clone)]
@@ -294,7 +275,6 @@ impl Config {
         let texts = Texts {
             system_prompt: read_text(SYSTEM_PROMPT_FILE)?,
             server_rules: read_text(SERVER_RULES_FILE)?.trim().to_owned(),
-            channel_guidelines: read_text(CHANNEL_GUIDELINES_FILE)?.trim().to_owned(),
         };
         Self::parse(&yaml, texts, env)
             .with_context(|| format!("invalid configuration in {CONFIG_FILE}"))
@@ -418,7 +398,6 @@ impl Config {
                 )?,
             },
             generic_server_rules: texts.server_rules,
-            generic_channel_guidelines: texts.channel_guidelines,
             system_prompt: texts.system_prompt,
         })
     }
@@ -515,7 +494,6 @@ mod tests {
         Texts {
             system_prompt: "prompt".into(),
             server_rules: "rules".into(),
-            channel_guidelines: "guidelines".into(),
         }
     }
 
@@ -585,10 +563,10 @@ mod tests {
         assert_eq!(config.ai.reasoning_effort, None);
         assert_eq!((config.ai.max_images, config.ai.max_videos), (16, 32));
         assert!(config.generic_server_rules.contains("Be respectful"));
-        assert_eq!(config.generic_channel_guidelines, "No specific guidelines.");
         assert!(config.system_prompt.contains("<|SERVER_RULES_INJECT|>"));
         assert!(config.system_prompt.contains("<|ALLOWED_ACTIONS_INJECT|>"));
         assert!(base.path().join(".env.example").is_file());
+        assert!(!base.path().join("config/channel_guidelines.md").exists());
 
         let path = base.path().join(SYSTEM_PROMPT_FILE);
         fs::write(&path, "my own prompt").unwrap();
@@ -597,18 +575,16 @@ mod tests {
     }
 
     #[test]
-    fn edited_default_rules_and_guidelines_are_used() {
+    fn edited_default_rules_are_used() {
         let base = installed();
         fs::write(base.path().join(SERVER_RULES_FILE), "\u{feff}No cats.\n").unwrap();
-        fs::write(base.path().join(CHANNEL_GUIDELINES_FILE), "Dogs only.\n").unwrap();
         create_missing_files(base.path()).unwrap();
         let config = Config::load(base.path(), &env(&[], &[])).unwrap();
         assert_eq!(config.generic_server_rules, "No cats.");
-        assert_eq!(config.generic_channel_guidelines, "Dogs only.");
     }
 
     #[test]
-    fn rules_from_an_older_config_file_move_into_the_new_files() {
+    fn rules_from_an_older_config_file_move_into_the_new_file() {
         let base = TempDir::new();
         fs::create_dir(base.path().join("config")).unwrap();
         let old = format!(
@@ -619,7 +595,19 @@ mod tests {
         create_missing_files(base.path()).unwrap();
         let config = Config::load(base.path(), &env(&[], &[])).unwrap();
         assert_eq!(config.generic_server_rules, "1. Our rule.");
-        assert_eq!(config.generic_channel_guidelines, "Ours.");
+    }
+
+    #[test]
+    fn a_leftover_channel_guidelines_file_is_ignored() {
+        // Older installs have the file, and may have left it blank.
+        for contents in ["Dogs only.\n", " \n"] {
+            let base = installed();
+            let path = base.path().join("config/channel_guidelines.md");
+            fs::write(&path, contents).unwrap();
+            create_missing_files(base.path()).unwrap();
+            Config::load(base.path(), &env(&[], &[])).unwrap();
+            assert_eq!(fs::read_to_string(&path).unwrap(), contents);
+        }
     }
 
     #[test]
@@ -661,11 +649,7 @@ mod tests {
         let error = Config::load(base.path(), &env(&[], &[])).unwrap_err();
         assert!(format!("{error:#}").contains("app_config.yml"));
 
-        for name in [
-            SYSTEM_PROMPT_FILE,
-            SERVER_RULES_FILE,
-            CHANNEL_GUIDELINES_FILE,
-        ] {
+        for name in [SYSTEM_PROMPT_FILE, SERVER_RULES_FILE] {
             let base = installed();
             fs::write(base.path().join(name), " \n").unwrap();
             let error = Config::load(base.path(), &env(&[], &[])).unwrap_err();

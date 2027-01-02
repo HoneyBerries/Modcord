@@ -11,9 +11,8 @@ use std::path::Path;
 
 use anyhow::Result;
 use chrono::{TimeDelta, Utc};
-use modcord::ai::{
-    self, Batch, BatchChannel, BatchUser, ChatMessage, Llm, Media, MediaKind, prompt,
-};
+use modcord::ai::prompt::{self, NO_CHANNEL_GUIDELINES};
+use modcord::ai::{self, Batch, BatchChannel, BatchUser, ChatMessage, Llm, Media, MediaKind};
 use modcord::config::{self, Config, Env};
 use modcord::model::{Action, ActionType, GuildPreferences, MessageDeletion};
 use serenity::model::id::{ChannelId, GuildId, MessageId, UserId};
@@ -41,7 +40,7 @@ async fn the_configured_model_follows_the_test_action_overrides() -> Result<()> 
         .init();
 
     let (config, llm) = live_model("actions", &key)?;
-    let batch = batch(&config.generic_channel_guidelines);
+    let batch = batch(NO_CHANNEL_GUIDELINES);
 
     let actions = decide(&config, &llm, &batch, &key).await;
     println!("{actions:#?}");
@@ -87,7 +86,7 @@ async fn the_configured_model_takes_a_linked_gif() -> Result<()> {
         return Ok(());
     };
     let (config, llm) = live_model("gif", &key)?;
-    let mut batch = batch(&config.generic_channel_guidelines);
+    let mut batch = batch(NO_CHANNEL_GUIDELINES);
     batch.messages[0].media = vec![Media {
         id: format!("{}-1", batch.messages[0].id),
         url: "https://media.giphy.com/media/3o7aD2saalBwwftBIY/giphy.gif".into(),
