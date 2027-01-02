@@ -133,10 +133,7 @@ async fn gifs_reach_the_model_as_videos_even_when_the_embed_comes_late() -> Resu
 
     let sent = Utc::now();
     let mut upload = discord::message(3_002, GENERAL, &alice(), "", sent);
-    upload["attachments"] = json!([{
-        "id": "7001", "filename": "party.gif", "size": 1, "width": 10, "height": 10,
-        "url": UPLOAD, "proxy_url": UPLOAD,
-    }]);
+    upload["attachments"] = json!([discord::attachment(7001, "party.gif", UPLOAD)]);
     // The history has the embed that the gateway's copy of the link did not have yet.
     let mut unfurled = discord::message(3_001, GENERAL, &alice(), LINK, sent);
     unfurled["embeds"] = json!([{"type": "gifv", "url": LINK, "video": {"url": VIDEO}}]);
@@ -190,10 +187,7 @@ async fn a_video_the_provider_refuses_does_not_cost_the_batch() -> Result<()> {
         .await;
 
     let mut upload = discord::message(3_001, GENERAL, &alice(), "buy my coins", Utc::now());
-    upload["attachments"] = json!([{
-        "id": "7001", "filename": "clip.mp4", "size": 1, "width": 10, "height": 10,
-        "url": UPLOAD, "proxy_url": UPLOAD,
-    }]);
+    upload["attachments"] = json!([discord::attachment(7001, "clip.mp4", UPLOAD)]);
     let mark = harness.mark().await;
     harness.gateway.dispatch("MESSAGE_CREATE", upload);
     let calls = harness.settled_mutations(mark, 3).await?;

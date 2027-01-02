@@ -150,7 +150,7 @@ async fn ask(
     instructions: &str,
     guild: GuildId,
     content: Vec<input::Part>,
-    schema: Value,
+    schema: &Value,
 ) -> Result<Vec<parser::Decision>> {
     let reply = llm.generate(instructions, content, schema).await?;
     tracing::debug!("Model reply for server {guild}: {reply}");
@@ -174,15 +174,7 @@ async fn ask_with_fallback(
     let mut steps = [Step::NewMessages, Step::NewImages, Step::NoMedia].into_iter();
     loop {
         let sent = turn.sent;
-        let error = match ask(
-            llm,
-            instructions,
-            batch.guild_id,
-            turn.parts,
-            schema.clone(),
-        )
-        .await
-        {
+        let error = match ask(llm, instructions, batch.guild_id, turn.parts, schema).await {
             Ok(decisions) => return Ok(decisions),
             Err(error) => error,
         };
@@ -191,18 +183,15 @@ async fn ask_with_fallback(
             return Err(error);
         }
         // The next step that would change what is sent.
-        turn = loop {
-            let Some(step) = steps.next() else {
-                return Err(error);
-            };
-            if failure == Failure::TimedOut && step != Step::NoMedia {
-                continue;
-            }
-            let less = build(step)?;
-            if less.sent != sent {
-                break less;
-            }
+        let next = steps
+            .by_ref()
+            .filter(|&step| failure != Failure::TimedOut || step == Step::NoMedia)
+            .map(build)
+            .find(|less| !matches!(less, Ok(less) if less.sent == sent));
+        let Some(next) = next else {
+            return Err(error);
         };
+        turn = next?;
         warn!(guild = %batch.guild_id, images = turn.sent.images, videos = turn.sent.videos, "asking the model again with less media, because the request failed: {error:#}");
     }
 }
@@ -233,9 +222,14 @@ pub async fn decide(
 
 #[cfg(test)]
 pub(crate) mod fixtures {
+    use std::time::Duration;
+
     use chrono::TimeDelta;
+    use serde_json::json;
+    use wiremock::{MockServer, ResponseTemplate};
 
     use super::*;
+    use crate::config::AiConfig;
 
     pub const GUILD: u64 = 1;
     pub const ALICE: u64 = 10;
@@ -261,6 +255,44 @@ pub(crate) mod fixtures {
             media: Vec::new(),
             reply_to: None,
         }
+    }
+
+    pub fn media(id: &str, kind: MediaKind) -> Media {
+        Media {
+            id: id.into(),
+            url: format!("https://cdn.example/{id}"),
+            kind,
+        }
+    }
+
+    /// The messages in the JSON of a request's content parts.
+    pub fn payload_messages(parts: &[Value]) -> Vec<Value> {
+        let text = parts[0]["text"].as_str().unwrap();
+        let (_, json) = text.split_once("\n\n").unwrap();
+        let json: Value = serde_json::from_str(json).unwrap();
+        json["channels"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|channel| channel["messages"].as_array().unwrap().clone())
+            .collect()
+    }
+
+    pub fn ai_config(server: &MockServer) -> AiConfig {
+        AiConfig {
+            base_url: server.uri(),
+            model_name: "m".into(),
+            request_timeout: Duration::from_secs(5),
+            reasoning_effort: None,
+            max_images: 16,
+            max_videos: 4,
+        }
+    }
+
+    /// A reply with `answer` as the model's text.
+    pub fn completion(answer: &Value) -> ResponseTemplate {
+        let reply = json!({"choices": [{"message": {"content": answer.to_string()}}]});
+        ResponseTemplate::new(200).set_body_json(reply)
     }
 
     pub fn user(id: u64, name: &str) -> BatchUser {
@@ -312,6 +344,7 @@ mod tests {
     use wiremock::matchers::{any, body_string_contains};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
+    use super::fixtures::{ai_config, completion, media};
     use super::*;
     use crate::config::AiConfig;
     use crate::model::MessageDeletion;
@@ -319,20 +352,11 @@ mod tests {
     /// A provider that answers every request with `answer` as the model's text.
     async fn model(answer: &Value) -> (MockServer, Llm) {
         let server = MockServer::start().await;
-        let reply = json!({"choices": [{"message": {"content": answer.to_string()}}]});
-        Mock::given(wiremock::matchers::any())
-            .respond_with(ResponseTemplate::new(200).set_body_json(reply))
+        Mock::given(any())
+            .respond_with(completion(answer))
             .mount(&server)
             .await;
-        let config = AiConfig {
-            base_url: server.uri(),
-            model_name: "m".into(),
-            request_timeout: Duration::from_secs(5),
-            reasoning_effort: None,
-            max_images: 16,
-            max_videos: 4,
-        };
-        let llm = Llm::new(&config, "sk-test").unwrap();
+        let llm = Llm::new(&ai_config(&server), "sk-test").unwrap();
         (server, llm)
     }
 
@@ -442,38 +466,24 @@ mod tests {
                 .mount(&server)
                 .await;
         }
-        let answer = json!({"users": []}).to_string();
         Mock::given(any())
-            .respond_with(
-                ResponseTemplate::new(200)
-                    .set_body_json(json!({"choices": [{"message": {"content": answer}}]})),
-            )
+            .respond_with(completion(&json!({"users": []})))
             .mount(&server)
             .await;
         let config = AiConfig {
-            base_url: server.uri(),
-            model_name: "m".into(),
             request_timeout,
-            reasoning_effort: None,
             max_images,
             max_videos,
+            ..ai_config(&server)
         };
         let llm = Llm::new(&config, "sk-test").unwrap();
         (server, llm)
     }
 
-    fn one(id: &str, kind: MediaKind) -> Media {
-        Media {
-            id: id.into(),
-            url: format!("https://cdn.example/{id}"),
-            kind,
-        }
-    }
-
     /// A new image and video, and an image in the history.
     fn with_history_image(history: &str) -> Batch {
         let mut batch = with_media(&[MediaKind::Image, MediaKind::Video]);
-        batch.history[0].media = vec![one(history, MediaKind::Image)];
+        batch.history[0].media = vec![media(history, MediaKind::Image)];
         batch
     }
 
@@ -482,11 +492,7 @@ mod tests {
         batch.messages[0].media = kinds
             .iter()
             .enumerate()
-            .map(|(number, &kind)| Media {
-                id: number.to_string(),
-                url: format!("https://cdn.example/{number}"),
-                kind,
-            })
+            .map(|(number, &kind)| media(&number.to_string(), kind))
             .collect();
         batch
     }
@@ -502,14 +508,8 @@ mod tests {
                 let body: Value = serde_json::from_slice(&request.body).unwrap();
                 let parts = body["messages"][1]["content"].as_array().unwrap();
                 let count = |kind: &str| parts.iter().filter(|part| part["type"] == kind).count();
-                let text = parts[0]["text"].as_str().unwrap();
-                let (_, json) = text.split_once("\n\n").unwrap();
-                let json: Value = serde_json::from_str(json).unwrap();
-                let hidden = json["channels"]
-                    .as_array()
-                    .unwrap()
+                let hidden = fixtures::payload_messages(parts)
                     .iter()
-                    .flat_map(|channel| channel["messages"].as_array().unwrap())
                     .filter_map(|message| message["media_not_shown"].as_u64())
                     .sum();
                 (count("image_url"), count("video_url"), hidden)

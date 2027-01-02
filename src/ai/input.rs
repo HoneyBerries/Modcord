@@ -43,7 +43,7 @@ pub struct VideoUrl {
 }
 
 /// A number of images and of videos: how many may be sent, or how many were.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct MediaCount {
     pub images: usize,
     pub videos: usize,
@@ -95,32 +95,23 @@ pub fn user_content(
     if media.peek().is_some() {
         content.push(text(MEDIA_HEADING.to_owned()));
     }
-    let mut sent = MediaCount {
-        images: 0,
-        videos: 0,
-    };
+    let mut sent = MediaCount::default();
     for item in media {
-        match item.kind {
-            MediaKind::Image => sent.images += 1,
-            MediaKind::Video => sent.videos += 1,
-        }
         let url = item.url.clone();
         let (label, part) = match item.kind {
-            MediaKind::Image => (
-                "Image",
-                Part::ImageUrl {
-                    image_url: ImageUrl {
-                        url,
-                        detail: "auto",
-                    },
-                },
-            ),
-            MediaKind::Video => (
-                "Video",
-                Part::VideoUrl {
-                    video_url: VideoUrl { url },
-                },
-            ),
+            MediaKind::Image => {
+                sent.images += 1;
+                let image_url = ImageUrl {
+                    url,
+                    detail: "auto",
+                };
+                ("Image", Part::ImageUrl { image_url })
+            }
+            MediaKind::Video => {
+                sent.videos += 1;
+                let video_url = VideoUrl { url };
+                ("Video", Part::VideoUrl { video_url })
+            }
         };
         content.push(text(format!("{label} {}:", item.id)));
         content.push(part);
@@ -153,15 +144,18 @@ struct Candidate {
 }
 
 /// The files of one kind that could be sent from new messages, or from history, newest message first.
-fn candidates(messages: &[(&ChatMessage, bool)], new: bool, kind: MediaKind) -> Vec<Candidate> {
+fn candidates(messages: &[Shown], new: bool, kind: MediaKind) -> Vec<Candidate> {
     let mut order: Vec<usize> = (0..messages.len())
-        .filter(|&index| messages[index].1 == new)
+        .filter(|&index| messages[index].is_new == new)
         .collect();
-    order.sort_by_key(|&index| Reverse((messages[index].0.sent_at, messages[index].0.id)));
+    order.sort_by_key(|&index| {
+        let message = messages[index].message;
+        Reverse((message.sent_at, message.id))
+    });
     order
         .into_iter()
         .flat_map(|index| {
-            let message = messages[index].0;
+            let message = messages[index].message;
             message
                 .media
                 .iter()
@@ -201,11 +195,7 @@ fn take_turns(mut queue: Vec<Candidate>) -> Vec<Candidate> {
 
 /// Which media go with each message, and how many of new messages the limits left out. New messages
 /// come before history, which fills the places left over, newest first.
-fn select(
-    messages: Vec<(&ChatMessage, bool)>,
-    limits: MediaCount,
-    step: Step,
-) -> (Vec<Shown<'_>>, usize) {
+fn select(mut messages: Vec<Shown<'_>>, limits: MediaCount, step: Step) -> (Vec<Shown<'_>>, usize) {
     let new_images = take_turns(candidates(&messages, true, MediaKind::Image));
     let new_videos = take_turns(candidates(&messages, true, MediaKind::Video));
     // A limit of 0 is the operator's choice, so what it leaves out is not worth a warning.
@@ -238,27 +228,22 @@ fn select(
         .map(|candidate| (candidate.message, candidate.item))
         .collect();
 
-    let shown = messages
-        .into_iter()
-        .enumerate()
-        .map(|(index, (message, is_new))| Shown {
-            message,
-            is_new,
-            media: message
-                .media
-                .iter()
-                .enumerate()
-                .filter(|(item, _)| chosen.contains(&(index, *item)))
-                .map(|(_, media)| media)
-                .collect(),
-        })
-        .collect();
-    (shown, over_limit)
+    for (index, shown) in messages.iter_mut().enumerate() {
+        shown.media = shown
+            .message
+            .media
+            .iter()
+            .enumerate()
+            .filter(|(item, _)| chosen.contains(&(index, *item)))
+            .map(|(_, media)| media)
+            .collect();
+    }
+    (messages, over_limit)
 }
 
-/// The new messages of the users being judged, then the history, each message once. The flag says
-/// whether a message is new.
-fn shown_messages(batch: &Batch) -> Vec<(&ChatMessage, bool)> {
+/// The new messages of the users being judged, then the history, each message once. Their media are
+/// filled in by [`select`].
+fn shown_messages(batch: &Batch) -> Vec<Shown<'_>> {
     let subjects: HashSet<UserId> = batch.subjects().map(|user| user.id).collect();
     let mut seen = HashSet::new();
     batch
@@ -268,6 +253,11 @@ fn shown_messages(batch: &Batch) -> Vec<(&ChatMessage, bool)> {
         .map(|message| (message, true))
         .chain(batch.history.iter().map(|message| (message, false)))
         .filter(|(message, _)| seen.insert(message.id))
+        .map(|(message, is_new)| Shown {
+            message,
+            is_new,
+            media: Vec::new(),
+        })
         .collect()
 }
 
@@ -486,14 +476,6 @@ mod tests {
         json.to_owned()
     }
 
-    fn media(id: &str, kind: MediaKind) -> Media {
-        Media {
-            id: id.into(),
-            url: format!("https://cdn.example/{id}"),
-            kind,
-        }
-    }
-
     fn past(kind: ActionType, timeout_secs: i64, ban_secs: i64) -> Action {
         Action {
             id: Uuid::nil(),
@@ -708,17 +690,8 @@ mod tests {
     }
 
     fn per_message(parts: &[Value]) -> Vec<(u64, Vec<String>, u64)> {
-        let (_, json) = parts[0]["text"]
-            .as_str()
-            .unwrap()
-            .split_once("\n\n")
-            .unwrap();
-        let json: Value = serde_json::from_str(json).unwrap();
-        let mut sent: Vec<_> = json["channels"]
-            .as_array()
-            .unwrap()
+        let mut sent: Vec<_> = payload_messages(parts)
             .iter()
-            .flat_map(|channel| channel["messages"].as_array().unwrap())
             .filter_map(|message| {
                 let ids: Vec<String> = ["image_ids", "video_ids"]
                     .iter()

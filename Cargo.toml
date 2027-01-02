@@ -1,6 +1,6 @@
 [package]
 name = "modcord"
-version = "4.5.0"
+version = "4.5.1"
 description = "AI-powered Discord moderation bot"
 edition = "2024"
 rust-version = "1.94"

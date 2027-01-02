@@ -71,6 +71,13 @@ pub fn message(id: u64, channel: u64, author: &Value, content: &str, sent: DateT
     })
 }
 
+pub fn attachment(id: u64, filename: &str, url: &str) -> Value {
+    json!({
+        "id": id.to_string(), "filename": filename, "size": 1, "width": 10, "height": 10,
+        "url": url, "proxy_url": url,
+    })
+}
+
 pub fn guild(roles: &[(u64, &str)], channels: &[(u64, &str)], members: Vec<Value>) -> Value {
     let roles: Vec<Value> = std::iter::once((GUILD, "@everyone"))
         .chain(roles.iter().copied())
