@@ -15,7 +15,7 @@ use tokio_util::task::TaskTracker;
 
 use crate::ai::Llm;
 use crate::config::Config;
-use crate::db::Db;
+use crate::database::Database;
 use crate::model::{Exempt, Exemptions, GuildPreferences};
 use crate::moderation::queue::Queues;
 
@@ -23,7 +23,7 @@ const MAX_CACHED_GUILDS: u64 = 10_000;
 
 pub struct App {
     pub config: Config,
-    pub db: Db,
+    pub database: Database,
     pub llm: Llm,
     /// Set by `--runtest`, which registers the commands and then stops. It changes nothing else on
     /// Discord: no background jobs, no events handled, no commands run.
@@ -42,12 +42,12 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(config: Config, db: Db, llm: Llm, run_test: bool) -> Self {
+    pub fn new(config: Config, database: Database, llm: Llm, run_test: bool) -> Self {
         let ttl = config.cache.rules_refresh;
         let queues = Queues::new(config.moderation.max_queue_size_per_guild);
         Self {
             config,
-            db,
+            database,
             llm,
             run_test,
             queues,
@@ -66,7 +66,7 @@ impl App {
         self.preferences
             .get(&self.epochs, guild, || async move {
                 Ok(self
-                    .db
+                    .database
                     .preferences(guild)
                     .await?
                     .unwrap_or_else(|| GuildPreferences::new(guild)))
@@ -75,7 +75,7 @@ impl App {
     }
 
     pub async fn save_preferences(&self, preferences: &GuildPreferences) -> Result<()> {
-        let result = self.db.save_preferences(preferences).await;
+        let result = self.database.save_preferences(preferences).await;
         self.forget_guild(preferences.guild_id).await;
         result
     }
@@ -88,7 +88,7 @@ impl App {
         audit_log_channel: Option<ChannelId>,
     ) -> Result<()> {
         let result = self
-            .db
+            .database
             .save_setup_channels(guild, rules_channel, audit_log_channel)
             .await;
         self.forget_guild(guild).await;
@@ -98,19 +98,19 @@ impl App {
     pub async fn exemptions(&self, guild: GuildId) -> Result<Arc<Exemptions>> {
         self.exemptions
             .get(&self.epochs, guild, || async move {
-                Ok(Arc::new(self.db.exemptions(guild).await?))
+                Ok(Arc::new(self.database.exemptions(guild).await?))
             })
             .await
     }
 
     pub async fn add_exemption(&self, guild: GuildId, target: Exempt) -> Result<()> {
-        let result = self.db.add_exemption(guild, target).await;
+        let result = self.database.add_exemption(guild, target).await;
         self.forget_guild(guild).await;
         result
     }
 
     pub async fn remove_exemption(&self, guild: GuildId, target: Exempt) -> Result<()> {
-        let result = self.db.remove_exemption(guild, target).await;
+        let result = self.database.remove_exemption(guild, target).await;
         self.forget_guild(guild).await;
         result
     }

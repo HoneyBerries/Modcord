@@ -1,30 +1,71 @@
-//! The one call to the model, over the OpenAI Responses API, which many providers implement.
+//! The one call to the model, over the Chat Completions API, which most providers implement. It is
+//! used rather than the Responses API because some providers take video only here.
 
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use async_openai::Client;
 use async_openai::config::OpenAIConfig;
 use async_openai::error::OpenAIError;
 use async_openai::middleware::HttpRequestFactory;
-use async_openai::types::responses::{
-    CreateResponse, InputItem, InputParam, ResponseFormatJsonSchema, ResponseTextParam,
-    TextResponseFormatConfiguration,
-};
 use chrono::{DateTime, Utc};
+use reqwest::StatusCode;
 use reqwest::header::HeaderValue;
 use serde_json::{Value, json};
 
+use super::input::{MediaCount, Part};
 use crate::config::AiConfig;
 
 const SCHEMA_NAME: &str = "dynamic_output_schema";
 /// How much of a provider's own words goes into an error message.
 const EXCERPT_CHARS: usize = 300;
 
+/// The provider answered with a failure status.
+#[derive(Debug, thiserror::Error)]
+#[error("the provider answered {status}: {excerpt}")]
+struct StatusError {
+    status: StatusCode,
+    excerpt: String,
+}
+
+/// What a failed request says about asking again with less media.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Failure {
+    /// A bad key or a rate limit: less media cannot help.
+    Final,
+    /// Every further wait may be as long, so only one more attempt is worth it.
+    TimedOut,
+    /// Possibly one of the files. A 403 or 404 belongs here: a provider that cannot download a link
+    /// may pass such a status on.
+    MaybeMedia,
+}
+
+impl Failure {
+    pub fn of(error: &anyhow::Error) -> Self {
+        for cause in error.chain() {
+            if let Some(StatusError { status, .. }) = cause.downcast_ref() {
+                return match *status {
+                    StatusCode::UNAUTHORIZED | StatusCode::TOO_MANY_REQUESTS => Self::Final,
+                    StatusCode::REQUEST_TIMEOUT | StatusCode::GATEWAY_TIMEOUT => Self::TimedOut,
+                    _ => Self::MaybeMedia,
+                };
+            }
+            if cause
+                .downcast_ref::<reqwest::Error>()
+                .is_some_and(reqwest::Error::is_timeout)
+            {
+                return Self::TimedOut;
+            }
+        }
+        Self::MaybeMedia
+    }
+}
+
 pub struct Llm {
     client: Client<OpenAIConfig>,
     model: String,
     reasoning_effort: Option<String>,
+    media_limits: MediaCount,
     outcomes: Mutex<Outcomes>,
 }
 
@@ -60,8 +101,17 @@ impl Llm {
             client: Client::build(http, endpoint).with_http_service(transport),
             model: config.model_name.clone(),
             reasoning_effort: config.reasoning_effort.clone(),
+            media_limits: MediaCount {
+                images: config.max_images,
+                videos: config.max_videos,
+            },
             outcomes: Mutex::default(),
         })
+    }
+
+    /// The most media one request may carry.
+    pub(super) fn media_limits(&self) -> MediaCount {
+        self.media_limits
     }
 
     pub fn last_success(&self) -> Option<DateTime<Utc>> {
@@ -76,15 +126,16 @@ impl Llm {
         self.outcomes.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// The text of the model's reply to `input`, constrained to `schema`. One attempt: a batch that
-    /// fails is dropped rather than paid for again.
+    /// The text of the model's reply to `content`, constrained to `schema`. One request, never
+    /// repeated as it was, so nothing is paid for twice. [`super::decide`] only asks again with less
+    /// media.
     pub(super) async fn generate(
         &self,
         instructions: &str,
-        input: InputItem,
+        content: Vec<Part>,
         schema: Value,
     ) -> Result<String> {
-        let reply = self.request(instructions, input, schema).await;
+        let reply = self.request(instructions, content, schema).await;
         let mut outcomes = self.outcomes();
         match reply {
             Ok(_) => outcomes.last_success = Some(Utc::now()),
@@ -93,30 +144,30 @@ impl Llm {
         reply
     }
 
-    async fn request(&self, instructions: &str, input: InputItem, schema: Value) -> Result<String> {
-        let request = CreateResponse {
-            model: Some(self.model.clone()),
-            instructions: Some(instructions.to_owned()),
-            input: InputParam::Items(vec![input]),
-            store: Some(false),
-            text: Some(ResponseTextParam {
-                format: TextResponseFormatConfiguration::JsonSchema(ResponseFormatJsonSchema {
-                    name: SCHEMA_NAME.to_owned(),
-                    description: None,
-                    schema,
-                    strict: Some(true),
-                }),
-                verbosity: None,
-            }),
-            ..Default::default()
-        };
-        let mut body = serde_json::to_value(request).context("could not encode the request")?;
-        // Providers accept efforts the SDK's enum has no name for.
+    async fn request(
+        &self,
+        instructions: &str,
+        content: Vec<Part>,
+        schema: Value,
+    ) -> Result<String> {
+        let mut body = json!({
+            "model": self.model,
+            "store": false,
+            "messages": [
+                {"role": "system", "content": instructions},
+                {"role": "user", "content": content},
+            ],
+            "response_format": {
+                "type": "json_schema",
+                "json_schema": {"name": SCHEMA_NAME, "strict": true, "schema": schema},
+            },
+        });
+        // A free-form string: providers accept efforts the SDK's enum has no name for.
         if let Some(effort) = &self.reasoning_effort {
-            body["reasoning"] = json!({"effort": effort});
+            body["reasoning_effort"] = json!(effort);
         }
         // Read as plain JSON: compatible providers leave out fields the SDK's type requires.
-        let reply: Value = match self.client.responses().create_byot(body).await {
+        let reply: Value = match self.client.chat().create_byot(body).await {
             Ok(reply) => reply,
             // The SDK's message quotes the whole body, which may be a long page of text.
             Err(OpenAIError::JSONDeserialize(error, body)) => {
@@ -125,9 +176,19 @@ impl Llm {
                     excerpt(&body)
                 )
             }
-            Err(error) => return Err(error).context("the request to the model failed"),
+            Err(error) => {
+                // The SDK's wrapper hides the status from `anyhow`, so it is taken out first.
+                let error = match error {
+                    OpenAIError::Boxed(inner) => match inner.downcast::<StatusError>() {
+                        Ok(status) => anyhow::Error::new(*status),
+                        Err(other) => anyhow!(other),
+                    },
+                    other => anyhow::Error::new(other),
+                };
+                return Err(error.context("the request to the model failed"));
+            }
         };
-        output_text(&reply)
+        reply_text(&reply)
     }
 }
 
@@ -146,8 +207,10 @@ async fn send(
         .text()
         .await
         .unwrap_or_else(|error| format!("(the body could not be read: {error})"));
-    let message = format!("the provider answered {status}: {}", excerpt(&body));
-    Err(OpenAIError::Boxed(message.into()))
+    Err(OpenAIError::Boxed(Box::new(StatusError {
+        status,
+        excerpt: excerpt(&body).to_owned(),
+    })))
 }
 
 fn excerpt(text: &str) -> &str {
@@ -156,47 +219,41 @@ fn excerpt(text: &str) -> &str {
         .map_or(text, |(end, _)| &text[..end])
 }
 
-/// The text of a Responses API reply. Only the fields that carry meaning are looked at.
-fn output_text(reply: &Value) -> Result<String> {
-    let field = |name| reply.get(name).filter(|value| !value.is_null());
-    if let Some(error) = field("error") {
+/// The text of a Chat Completions reply. Only the fields that carry meaning are looked at, so any
+/// reasoning the provider adds is ignored.
+fn reply_text(reply: &Value) -> Result<String> {
+    if let Some(error) = reply.get("error").filter(|error| !error.is_null()) {
         let message = error
             .get("message")
             .and_then(Value::as_str)
             .map_or_else(|| error.to_string(), str::to_owned);
         bail!("the model returned an error: {}", excerpt(&message));
     }
-    if let Some(details) = field("incomplete_details") {
-        let reason = details.get("reason").and_then(Value::as_str);
-        bail!(
-            "the model's reply is incomplete: {}",
-            excerpt(reason.unwrap_or("no reason given"))
-        );
+    let choice = reply
+        .get("choices")
+        .and_then(|choices| choices.get(0))
+        .context("the model returned no choices")?;
+    let message = &choice["message"];
+    if let Some(refusal) = message["refusal"].as_str().filter(|text| !text.is_empty()) {
+        bail!("the model refused the request: {}", excerpt(refusal));
     }
-    if let Some(status @ ("failed" | "incomplete" | "cancelled")) =
-        field("status").and_then(Value::as_str)
-    {
-        bail!("the model's reply has status '{status}'");
+    match choice["finish_reason"].as_str() {
+        Some("length") => bail!("the model's reply is incomplete: it hit the length limit"),
+        Some("content_filter") => {
+            bail!("the model's reply was stopped by the provider's content filter")
+        }
+        _ => {}
     }
 
-    let mut text = String::new();
-    let items = field("output").and_then(Value::as_array);
-    let parts = items
-        .into_iter()
-        .flatten()
-        // Reasoning items have content too, which is not the answer.
-        .filter(|item| item["type"] == "message")
-        .filter_map(|item| item["content"].as_array())
-        .flatten();
-    for part in parts {
-        if part["type"] == "refusal" {
-            let refusal = part["refusal"].as_str().unwrap_or_default();
-            bail!("the model refused the request: {}", excerpt(refusal));
-        }
-        if part["type"] == "output_text" {
-            text.push_str(part["text"].as_str().unwrap_or_default());
-        }
-    }
+    let text = match &message["content"] {
+        Value::String(text) => text.clone(),
+        Value::Array(parts) => parts
+            .iter()
+            .filter(|part| part["type"] == "text")
+            .filter_map(|part| part["text"].as_str())
+            .collect(),
+        _ => String::new(),
+    };
     ensure!(!text.trim().is_empty(), "the model returned no text");
     Ok(text)
 }
@@ -205,7 +262,6 @@ fn output_text(reply: &Value) -> Result<String> {
 mod tests {
     use std::time::Duration;
 
-    use async_openai::types::responses::{EasyInputContent, EasyInputMessage};
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -214,7 +270,7 @@ mod tests {
     async fn provider(response: ResponseTemplate) -> MockServer {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
-            .and(path("/v1/responses"))
+            .and(path("/v1/chat/completions"))
             .respond_with(response)
             .mount(&server)
             .await;
@@ -231,14 +287,13 @@ mod tests {
             model_name: "some/model".into(),
             request_timeout: Duration::from_secs(5),
             reasoning_effort: Some("xhigh-provider-only".into()),
+            max_images: 16,
+            max_videos: 4,
         }
     }
 
-    fn input() -> InputItem {
-        InputItem::EasyMessage(EasyInputMessage {
-            content: EasyInputContent::Text("hi".into()),
-            ..Default::default()
-        })
+    fn content() -> Vec<Part> {
+        vec![Part::Text { text: "hi".into() }]
     }
 
     fn schema() -> Value {
@@ -246,24 +301,21 @@ mod tests {
     }
 
     async fn generate(llm: &Llm) -> Result<String> {
-        llm.generate("be fair", input(), schema()).await
+        llm.generate("be fair", content(), schema()).await
     }
 
-    fn text(text: &str) -> Value {
-        json!({"type": "output_text", "text": text, "annotations": []})
+    fn choice(message: Value, finish_reason: &str) -> Value {
+        json!({"index": 0, "message": message, "finish_reason": finish_reason})
     }
 
-    fn message(content: Value) -> Value {
+    fn answer(content: Value) -> Value {
+        json!({"role": "assistant", "content": content, "refusal": null})
+    }
+
+    fn completed(content: Value) -> Value {
         json!({
-            "type": "message", "id": "msg_1", "role": "assistant", "status": "completed",
-            "content": content,
-        })
-    }
-
-    fn completed(output: Value) -> Value {
-        json!({
-            "id": "resp_1", "object": "response", "created_at": 1, "model": "some/model",
-            "status": "completed", "error": null, "incomplete_details": null, "output": output,
+            "id": "chatcmpl_1", "object": "chat.completion", "created": 1, "model": "some/model",
+            "choices": [choice(answer(content), "stop")],
         })
     }
 
@@ -272,15 +324,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn sends_exactly_one_responses_api_request() {
-        let server = replying(completed(json!([message(json!([text("{}")]))]))).await;
+    async fn sends_exactly_one_chat_completions_request() {
+        let server = replying(completed(json!("{}"))).await;
         let llm = Llm::new(&config(&server), "sk-test").unwrap();
         assert_eq!(generate(&llm).await.unwrap(), "{}");
 
         let requests = sent(&server).await;
         assert_eq!(requests.len(), 1);
         let request = &requests[0];
-        assert_eq!(request.url.path(), "/v1/responses");
+        assert_eq!(request.url.path(), "/v1/chat/completions");
         assert_eq!(request.headers["authorization"], "Bearer sk-test");
         assert_eq!(request.headers["content-type"], "application/json");
         assert_eq!(
@@ -296,21 +348,22 @@ mod tests {
             body,
             json!({
                 "model": "some/model",
-                "instructions": "be fair",
-                "input": [{"type": "message", "role": "user", "content": "hi"}],
                 "store": false,
-                "text": {"format": {
-                    "type": "json_schema",
+                "messages": [
+                    {"role": "system", "content": "be fair"},
+                    {"role": "user", "content": [{"type": "text", "text": "hi"}]},
+                ],
+                "response_format": {"type": "json_schema", "json_schema": {
                     "name": "dynamic_output_schema",
                     "strict": true,
                     "schema": schema(),
                 }},
-                "reasoning": {"effort": "xhigh-provider-only"},
+                "reasoning_effort": "xhigh-provider-only",
             })
         );
         // The model writes its answer in the schema's order, so that order has to survive.
         assert_eq!(
-            body["text"]["format"]["schema"].to_string(),
+            body["response_format"]["json_schema"]["schema"].to_string(),
             r#"{"type":"object","properties":{"user_id":{},"reason":{},"action":{}}}"#
         );
         assert!(llm.last_success().is_some() && llm.last_failure().is_none());
@@ -318,26 +371,36 @@ mod tests {
 
     #[tokio::test]
     async fn reasoning_is_left_out_when_not_configured() {
-        let server = replying(completed(json!([message(json!([text("{}")]))]))).await;
+        let server = replying(completed(json!("{}"))).await;
         let mut config = config(&server);
         config.reasoning_effort = None;
         generate(&Llm::new(&config, "sk-test").unwrap())
             .await
             .unwrap();
         let body: Value = serde_json::from_slice(&sent(&server).await[0].body).unwrap();
-        assert!(body.get("reasoning").is_none());
+        assert!(body.get("reasoning_effort").is_none());
     }
 
     #[tokio::test]
-    async fn only_message_text_is_read_even_from_a_sparse_reply() {
-        // No id, model, status or annotations, and reasoning before the answer.
-        let server = replying(json!({"output": [
-            {"type": "reasoning", "content": [{"type": "reasoning_text", "text": "hmm"}]},
-            {"type": "message", "content": [
-                {"type": "output_text", "text": "{\"users\""},
-                {"type": "output_text", "text": ":[]}"},
-            ]},
-        ]}))
+    async fn only_the_answer_is_read_even_from_a_sparse_reply() {
+        // No id, model, role or finish reason, and reasoning beside the answer.
+        let server = replying(json!({"choices": [{"message": {
+            "reasoning_content": "hmm",
+            "reasoning": "hmm",
+            "content": "{\"users\":[]}",
+        }}]}))
+        .await;
+        let llm = Llm::new(&config(&server), "sk-test").unwrap();
+        assert_eq!(generate(&llm).await.unwrap(), "{\"users\":[]}");
+    }
+
+    #[tokio::test]
+    async fn content_in_text_parts_is_joined() {
+        let server = replying(completed(json!([
+            {"type": "thinking", "thinking": "hmm", "text": "hmm"},
+            {"type": "text", "text": "{\"users\""},
+            {"type": "text", "text": ":[]}"},
+        ])))
         .await;
         let llm = Llm::new(&config(&server), "sk-test").unwrap();
         assert_eq!(generate(&llm).await.unwrap(), "{\"users\":[]}");
@@ -355,40 +418,38 @@ mod tests {
 
     #[tokio::test]
     async fn unusable_replies_are_errors() {
-        let answer = message(json!([text("{}")]));
+        let choices = json!([choice(answer(json!("{}")), "stop")]);
+        let refusing = json!({"content": "{}", "refusal": "I will not"});
         for (reply, expected) in [
             (
-                json!({"error": {"code": "server_error", "message": "boom"}, "output": [answer]}),
+                json!({"error": {"code": "server_error", "message": "boom"}, "choices": choices}),
                 "boom",
             ),
             (
-                json!({"error": "quota used up", "output": [answer]}),
+                json!({"error": "quota used up", "choices": choices}),
                 "quota used up",
             ),
             (
-                json!({
-                    "status": "incomplete", "output": [answer],
-                    "incomplete_details": {"reason": "max_output_tokens"},
-                }),
-                "max_output_tokens",
-            ),
-            (
-                json!({"status": "incomplete", "output": [answer]}),
+                json!({"choices": [choice(answer(json!("{}")), "length")]}),
                 "incomplete",
             ),
-            (json!({"status": "failed", "output": []}), "failed"),
             (
-                completed(json!([message(json!([
-                    text("{}"),
-                    {"type": "refusal", "refusal": "I will not"},
-                ]))])),
+                json!({"choices": [choice(answer(json!("{}")), "content_filter")]}),
+                "content filter",
+            ),
+            (
+                json!({"choices": [choice(refusing, "stop")]}),
                 "refused the request: I will not",
             ),
+            (json!({"choices": []}), "no choices"),
+            (json!({"choices": null}), "no choices"),
+            (json!({}), "no choices"),
+            (json!([]), "no choices"),
+            (completed(json!(null)), "no text"),
+            (completed(json!("")), "no text"),
+            (completed(json!(" \n")), "no text"),
             (completed(json!([])), "no text"),
-            (completed(json!([message(json!([text("")]))])), "no text"),
-            (completed(json!([message(json!([text(" \n")]))])), "no text"),
-            (json!({}), "no text"),
-            (json!([]), "no text"),
+            (json!({"choices": [{}]}), "no text"),
         ] {
             let error = failure(ResponseTemplate::new(200).set_body_json(reply.clone())).await;
             assert!(error.contains(expected), "{reply}: {error}");
@@ -426,6 +487,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn statuses_say_whether_less_media_can_help() {
+        for (status, expected) in [
+            (401, Failure::Final),
+            (404, Failure::MaybeMedia),
+            (408, Failure::TimedOut),
+            (504, Failure::TimedOut),
+            (429, Failure::Final),
+            (400, Failure::MaybeMedia),
+            (403, Failure::MaybeMedia),
+            (413, Failure::MaybeMedia),
+            (415, Failure::MaybeMedia),
+            (422, Failure::MaybeMedia),
+            (500, Failure::MaybeMedia),
+        ] {
+            let server = provider(ResponseTemplate::new(status)).await;
+            let llm = Llm::new(&config(&server), "sk-test").unwrap();
+            let error = generate(&llm).await.unwrap_err();
+            assert_eq!(Failure::of(&error), expected, "{status}: {error:#}");
+        }
+    }
+
+    #[tokio::test]
     async fn long_error_bodies_are_cut_short() {
         let response = ResponseTemplate::new(422).set_body_string("é".repeat(5000));
         let error = failure(response).await;
@@ -446,6 +529,7 @@ mod tests {
                 .is_some_and(reqwest::Error::is_timeout)
         });
         assert!(timed_out, "{error:#}");
+        assert_eq!(Failure::of(&error), Failure::TimedOut);
         assert!(llm.last_failure().is_some());
     }
 
@@ -456,6 +540,8 @@ mod tests {
             model_name: "m".into(),
             request_timeout: Duration::from_secs(1),
             reasoning_effort: None,
+            max_images: 16,
+            max_videos: 4,
         };
         let error = Llm::new(&config, "sk-secret\n").err().unwrap();
         assert!(!format!("{error:#}").contains("sk-secret"));

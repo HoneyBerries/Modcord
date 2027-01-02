@@ -4,10 +4,10 @@ use anyhow::Result;
 use serenity::model::id::{ChannelId, GuildId};
 use sqlx::Row;
 
-use super::{Db, optional_id};
+use super::{Database, optional_id};
 use crate::model::{ChannelGuidelines, GuildRules};
 
-impl Db {
+impl Database {
     pub async fn guild_rules(&self, guild: GuildId) -> Result<Option<GuildRules>> {
         self.run("load guild rules", async |connection| {
             sqlx::query("SELECT rules_channel_id, rules_text FROM guild_rules WHERE guild_id = $1")

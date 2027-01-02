@@ -13,7 +13,7 @@ bot can adopt an existing Java installation. See [Rolling back to the Java relea
 
 - A Discord application with a bot user. Turn on the privileged **Server Members** and
   **Message Content** intents in the Developer Portal.
-- An API key, endpoint and model name for an OpenAI-compatible Responses API. The endpoint and
+- An API key, endpoint and model name for an OpenAI-compatible Chat Completions API with structured output. The endpoint and
   model have no default; set them in `config/app_config.yml`.
 - PostgreSQL 18 (the Docker Compose file runs one for you).
 - For the Docker route: Docker with Compose. For the Cargo route: the Rust toolchain
@@ -34,6 +34,14 @@ missing. Existing files are never overwritten. On a new install the bot then sto
 - `config/server_rules.md`: the rules used for a server that has none of its own.
 - `config/channel_guidelines.md`: the guidelines used for a channel that has none of its own.
 - `.env.example`: a template for `.env`.
+
+The model is sent the images, videos and GIFs of messages, up to `ai_settings.max_images`
+(default 16) and `ai_settings.max_videos` (default 32) per request; 0 sends none. Set `max_videos`
+to 0 for a model that takes no video, and lower `max_images` to your provider's limit. New messages
+come before history, which fills the places left over; new places are shared between authors. If a request with media fails, the bot asks
+again with the media of new messages only, then their images only, then none, so that one bad file
+does not lose the batch. After a timeout, including a 408 or 504 from the provider, it goes straight
+to none. A rejected key (401) and a rate limit (429) are not retried.
 
 Restart the bot after editing any of these. An older `app_config.yml` that still has
 `generic_server_rules` or `generic_channel_guidelines` has them copied into the two new files the
@@ -120,7 +128,8 @@ dependencies.
 
 The live model test is off by default. It sends a real request and costs money. It uses the bundled
 settings, not your `config/app_config.yml`, and calls W&B Inference unless you set
-`MODCORD_LIVE_LLM_BASE_URL` and `MODCORD_LIVE_LLM_MODEL`:
+`MODCORD_LIVE_LLM_BASE_URL` and `MODCORD_LIVE_LLM_MODEL`. For a model that takes video,
+`MODCORD_LIVE_LLM_VIDEO=1` also runs the GIF test:
 
 ```bash
 MODCORD_LIVE_LLM=1 OPENAI_API_KEY=... cargo test --test live_llm -- --include-ignored --nocapture
@@ -153,7 +162,7 @@ When the bot joins a server, it finds the rules and audit-log channels, creates 
 
 ## Tests and CI
 
-Tests live in `src/` (unit tests next to the code they test), `tests/db.rs` (the database,
+Tests live in `src/` (unit tests next to the code they test), `tests/database.rs` (the database,
 against a PostgreSQL container, so they need Docker) and `tests/live_llm.rs` (the real model,
 opt-in).
 
@@ -308,7 +317,7 @@ volumes.
 
 - `src/main.rs`: start-up and shutdown
 - `src/config.rs`: configuration, secrets, and the first-start files
-- `src/db/`: PostgreSQL access and the migration takeover
+- `src/database/`: PostgreSQL access and the migration takeover
 - `src/ai/`: the model call, its input, schema, reply parsing and validation
 - `src/moderation/`: the per-server queues, batch building, and carrying out actions
 - `src/discord/`: the gateway connection, events, embeds, onboarding and permissions

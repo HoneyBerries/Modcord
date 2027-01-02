@@ -7,7 +7,7 @@ use anyhow::{Context, Result, ensure};
 use serenity::model::id::{GuildId, UserId};
 use sqlx::Connection;
 
-use super::Db;
+use super::Database;
 
 /// A health check that takes this long counts as failed. It leaves room to replace one dead
 /// connection and still answer a Discord interaction, which expires after three seconds.
@@ -23,7 +23,7 @@ pub struct PoolStats {
     pub waiting: usize,
 }
 
-impl Db {
+impl Database {
     pub async fn is_special_user(&self, user: UserId) -> Result<bool> {
         self.run("check for a special user", async |connection| {
             sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM special_users WHERE user_id = $1)")

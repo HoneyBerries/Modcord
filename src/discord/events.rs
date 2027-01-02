@@ -182,7 +182,7 @@ async fn on_guild_removed(app: &Arc<App>, guild: GuildId, unavailable: bool) {
     // Held like a setup, so a setup that is under way cannot store settings after the purge.
     let _turn = app.onboarding.lock().await;
     app.queues.evict(guild);
-    if let Err(error) = app.db.purge_guild(guild).await {
+    if let Err(error) = app.database.purge_guild(guild).await {
         error!(guild = %guild, "could not purge the data of a server the bot has left: {error:#}");
     }
     app.forget_guild(guild).await;

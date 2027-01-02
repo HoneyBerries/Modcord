@@ -2075,7 +2075,7 @@ dependencies = [
 
 [[package]]
 name = "modcord"
-version = "4.0.2"
+version = "4.5.0"
 dependencies = [
  "anyhow",
  "async-openai",

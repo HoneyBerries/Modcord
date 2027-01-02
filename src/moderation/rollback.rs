@@ -25,7 +25,7 @@ pub async fn rollback(
     action_id: Uuid,
     reason: &str,
 ) -> Result<bool> {
-    let Some(action) = app.db.action(action_id).await? else {
+    let Some(action) = app.database.action(action_id).await? else {
         warn!(action = %action_id, "cannot roll back: the action is not stored");
         return Ok(false);
     };
@@ -44,7 +44,7 @@ pub async fn rollback(
         }
     };
     if undone {
-        app.db.record_reversal(action_id, reason).await?;
+        app.database.record_reversal(action_id, reason).await?;
     }
     Ok(undone)
 }

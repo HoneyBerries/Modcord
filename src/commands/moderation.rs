@@ -153,7 +153,7 @@ async fn action_list(
         return Ok(());
     };
     let app = &ctx.data().app;
-    let actions = app.db.recent_actions(guild, limit).await?;
+    let actions = app.database.recent_actions(guild, limit).await?;
     if actions.is_empty() {
         shared::reply(
             ctx,
@@ -181,7 +181,7 @@ async fn action_user(
         return Ok(());
     };
     let app = &ctx.data().app;
-    let actions = app.db.actions_for_member(guild, user.id).await?;
+    let actions = app.database.actions_for_member(guild, user.id).await?;
     if actions.is_empty() {
         shared::reply(ctx, "No actions found for that user.").await?;
         return Ok(());
@@ -211,7 +211,7 @@ async fn action_get(
         }
     };
     let app = &ctx.data().app;
-    let Some(action) = app.db.action(id).await? else {
+    let Some(action) = app.database.action(id).await? else {
         shared::reply(ctx, format!("Action `{id}` not found.")).await?;
         return Ok(());
     };
@@ -251,7 +251,7 @@ async fn rollback_action(
     };
     let reason = reason.unwrap_or_else(|| DEFAULT_REASON.to_owned());
     let app = &ctx.data().app;
-    let Some(action) = app.db.action(id).await? else {
+    let Some(action) = app.database.action(id).await? else {
         shared::reply(ctx, format!("Action `{id}` not found in the database.")).await?;
         return Ok(());
     };
@@ -361,7 +361,7 @@ async fn act(
         deletions: Vec::new(),
     };
 
-    if let Err(error) = app.db.record_action(&action).await {
+    if let Err(error) = app.database.record_action(&action).await {
         error!(action = %action.id, guild = %guild, "could not record the moderator's action: {error:#}");
         shared::reply(ctx, "Could not record the action, so nothing was done.").await?;
         return Ok(());

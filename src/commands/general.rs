@@ -13,7 +13,7 @@ use serenity::model::permissions::Permissions;
 use tracing::{error, info, warn};
 
 use super::shared::{self, Context, is_special, reply};
-use crate::db::PoolStats;
+use crate::database::PoolStats;
 use crate::discord::client::{Data, Error};
 use crate::discord::content::{MESSAGE_CHARS, RULES_MESSAGE_LIMIT, rules_text};
 use crate::discord::embeds;
@@ -70,7 +70,7 @@ pub(super) async fn health(ctx: Context<'_>) -> Result<(), Error> {
     ctx.defer_ephemeral().await?;
     let app = &ctx.data().app;
     let database_ok = app
-        .db
+        .database
         .ping()
         .await
         .inspect_err(|error| warn!("database health check failed: {error:#}"))
@@ -80,7 +80,7 @@ pub(super) async fn health(ctx: Context<'_>) -> Result<(), Error> {
             .await
             .is_some_and(|gateway| gateway.stage == ConnectionStage::Connected),
         database_ok,
-        app.db.pool_stats(),
+        app.database.pool_stats(),
         app.llm.last_success(),
         app.llm.last_failure(),
     );
@@ -277,7 +277,7 @@ async fn current_rules(ctx: Context<'_>, guild: GuildId) -> Result<Option<String
     let stored = ctx
         .data()
         .app
-        .db
+        .database
         .guild_rules(guild)
         .await?
         .and_then(|rules| rules.rules_text)
@@ -298,7 +298,7 @@ async fn refresh_from_channel(
     guild: GuildId,
 ) -> Result<Option<GuildRules>, Error> {
     let app = &ctx.data().app;
-    let stored = app.db.guild_rules(guild).await?;
+    let stored = app.database.guild_rules(guild).await?;
     let channel = match stored.as_ref().and_then(|rules| rules.rules_channel_id) {
         Some(channel) => Some(channel),
         None => app.preferences(guild).await?.rules_channel_id,
@@ -315,7 +315,7 @@ async fn refresh_from_channel(
             .filter(|text| !text.trim().is_empty()),
     };
     if rules.rules_text.is_some() {
-        app.db.save_guild_rules(&rules).await?;
+        app.database.save_guild_rules(&rules).await?;
     }
     Ok(Some(rules))
 }

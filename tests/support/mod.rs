@@ -19,7 +19,7 @@ use chrono::Utc;
 use modcord::ai::Llm;
 use modcord::app::App;
 use modcord::config::{self, Config, Env};
-use modcord::db::Db;
+use modcord::database::Database;
 use modcord::discord::client;
 use modcord::model::GuildPreferences;
 use serde_json::{Value, json};
@@ -89,6 +89,16 @@ impl Harness {
     /// As `start`, and with `run_test` set as `--runtest` sets it: the bot registers its commands and
     /// then does nothing else.
     pub async fn start_with(run_test: bool) -> Result<Self> {
+        Self::launch(run_test, 0).await
+    }
+
+    /// As `start`, and with up to `messages` of each channel's history read for every batch. The test
+    /// has to answer for that history itself.
+    pub async fn start_with_history(messages: usize) -> Result<Self> {
+        Self::launch(false, messages).await
+    }
+
+    async fn launch(run_test: bool, history: usize) -> Result<Self> {
         // Output is shown only for failing tests, and RUST_LOG turns it on for all of them.
         let _ = tracing_subscriber::fmt()
             .with_test_writer()
@@ -116,7 +126,7 @@ impl Harness {
             ("rules_cache_refresh", "3600".to_owned()),
             ("channel_guidelines_cache_refresh", "3600".to_owned()),
             ("queue_duration", "0.5".to_owned()),
-            ("num_history_context_messages", "0".to_owned()),
+            ("num_history_context_messages", history.to_string()),
             ("base_url", format!("\"{}/v1\"", llm.uri())),
             ("model_name", "\"test-model\"".to_owned()),
             ("api_request_timeout", "10".to_owned()),
@@ -127,8 +137,8 @@ impl Harness {
 
         let config = Config::load(&home, &Env::new(HashMap::new(), HashMap::new()))?;
         let llm_client = Llm::new(&config.ai, "test-key")?;
-        let db = Db::connect(&config.database, "postgres").await?;
-        let app = Arc::new(App::new(config, db, llm_client, run_test));
+        let database = Database::connect(&config.database, "postgres").await?;
+        let app = Arc::new(App::new(config, database, llm_client, run_test));
         let http = HttpBuilder::new("test-token")
             .proxy(discord.uri())
             .ratelimiter_disabled(true)
@@ -265,7 +275,7 @@ impl Harness {
     /// Mounts are used in the order they were added, so a failure followed by a success works.
     pub async fn model_answers(&self, response: ResponseTemplate, times: Option<u64>) {
         let mock = Mock::given(method("POST"))
-            .and(path("/v1/responses"))
+            .and(path("/v1/chat/completions"))
             .respond_with(response);
         let mock = match times {
             Some(times) => mock.up_to_n_times(times),
@@ -350,21 +360,18 @@ pub fn set_up_preferences(ai_enabled: bool) -> GuildPreferences {
     preferences
 }
 
-/// The model's reply, as the Responses API sends it: the JSON the bot asked for, in an output message.
+/// The model's reply, as Chat Completions sends it: the JSON the bot asked for, in the message.
 pub fn model_reply(users: Value) -> ResponseTemplate {
     let text = json!({"guild_id": GUILD.to_string(), "users": users}).to_string();
     ResponseTemplate::new(200).set_body_json(json!({
-        "id": "resp_test",
-        "object": "response",
-        "created_at": 0,
+        "id": "chatcmpl_test",
+        "object": "chat.completion",
+        "created": 0,
         "model": "test-model",
-        "status": "completed",
-        "output": [{
-            "id": "msg_test",
-            "type": "message",
-            "role": "assistant",
-            "status": "completed",
-            "content": [{"type": "output_text", "text": text, "annotations": []}],
+        "choices": [{
+            "index": 0,
+            "message": {"role": "assistant", "content": text},
+            "finish_reason": "stop",
         }],
     }))
 }

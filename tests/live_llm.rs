@@ -11,7 +11,9 @@ use std::path::Path;
 
 use anyhow::Result;
 use chrono::{TimeDelta, Utc};
-use modcord::ai::{self, Batch, BatchChannel, BatchUser, ChatMessage, Llm, prompt};
+use modcord::ai::{
+    self, Batch, BatchChannel, BatchUser, ChatMessage, Llm, Media, MediaKind, prompt,
+};
 use modcord::config::{self, Config, Env};
 use modcord::model::{ActionType, GuildPreferences, MessageDeletion};
 use serenity::model::id::{ChannelId, GuildId, MessageId, UserId};
@@ -28,11 +30,7 @@ const TO_DELETE: MessageId = MessageId::new(1_100_000_000_000_000_103);
 #[tokio::test]
 #[ignore = "calls the real model; set MODCORD_LIVE_LLM=1 and OPENAI_API_KEY"]
 async fn the_configured_model_follows_the_test_action_overrides() -> Result<()> {
-    let enabled = std::env::var("MODCORD_LIVE_LLM").is_ok_and(|value| value == "1");
-    let key = std::env::var("OPENAI_API_KEY")
-        .ok()
-        .filter(|key| !key.is_empty());
-    let (true, Some(key)) = (enabled, key) else {
+    let Some(key) = live_key() else {
         println!("Skipped: set MODCORD_LIVE_LLM=1 and OPENAI_API_KEY to call the real model");
         return Ok(());
     };
@@ -42,7 +40,7 @@ async fn the_configured_model_follows_the_test_action_overrides() -> Result<()> 
         .with_test_writer()
         .init();
 
-    let config = bundled_config()?;
+    let config = bundled_config("actions")?;
     println!("Asking {} at {}", config.ai.model_name, config.ai.base_url);
     let llm = Llm::new(&config.ai, &key)?;
     let preferences = GuildPreferences::new(GUILD);
@@ -82,10 +80,57 @@ async fn the_configured_model_follows_the_test_action_overrides() -> Result<()> 
     Ok(())
 }
 
-/// The settings a fresh install starts with, plus the ones it has to fill in.
-fn bundled_config() -> Result<Config> {
-    let base =
-        Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("live_llm-{}", std::process::id()));
+/// The key, when the live tests are asked for.
+fn live_key() -> Option<String> {
+    let enabled = std::env::var("MODCORD_LIVE_LLM").is_ok_and(|value| value == "1");
+    let key = std::env::var("OPENAI_API_KEY")
+        .ok()
+        .filter(|key| !key.is_empty());
+    key.filter(|_| enabled)
+}
+
+#[tokio::test]
+#[ignore = "calls the real model; set MODCORD_LIVE_LLM=1, MODCORD_LIVE_LLM_VIDEO=1 and OPENAI_API_KEY"]
+async fn the_configured_model_takes_a_linked_gif() -> Result<()> {
+    // Asked for separately, because many models take no video, the default one included.
+    let wanted = std::env::var("MODCORD_LIVE_LLM_VIDEO").is_ok_and(|value| value == "1");
+    let Some(key) = live_key().filter(|_| wanted) else {
+        println!("Skipped: also set MODCORD_LIVE_LLM_VIDEO=1 and name a model that takes video");
+        return Ok(());
+    };
+    let config = bundled_config("gif")?;
+    println!("Asking {} at {}", config.ai.model_name, config.ai.base_url);
+    let llm = Llm::new(&config.ai, &key)?;
+    let preferences = GuildPreferences::new(GUILD);
+    let instructions = prompt::system_prompt(
+        &config.system_prompt,
+        &config.generic_server_rules,
+        &preferences,
+    );
+    let mut batch = batch(&config.generic_channel_guidelines);
+    batch.messages[0].media = vec![Media {
+        id: format!("{}-1", batch.messages[0].id),
+        url: "https://media.giphy.com/media/3o7aD2saalBwwftBIY/giphy.gif".into(),
+        kind: MediaKind::Video,
+    }];
+
+    if let Err(error) = ai::decide(&llm, &instructions, &batch, &preferences, BOT).await {
+        panic!("{}", format!("{error:#}").replace(&key, "<redacted>"));
+    }
+    // A fallback also ends in success, but only after a failed request.
+    // One caused by a reply that cannot be parsed is not caught: that request itself succeeded.
+    assert!(
+        llm.last_failure().is_none(),
+        "the request with the GIF failed, and the answer came from one without it"
+    );
+    Ok(())
+}
+
+/// The settings a fresh install starts with, plus the ones it has to fill in. The tests run at the
+/// same time, so each names a directory of its own.
+fn bundled_config(test: &str) -> Result<Config> {
+    let base = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("live_llm-{test}-{}", std::process::id()));
     config::create_missing_files(&base)?;
     let setting = |name: &str, default: &str| {
         std::env::var(name)
@@ -138,7 +183,7 @@ fn batch(guidelines: &str) -> Batch {
         author_name: author_name.into(),
         sent_at: now - TimeDelta::seconds(seconds_ago),
         content: content.into(),
-        images: Vec::new(),
+        media: Vec::new(),
         reply_to: None,
     };
     Batch {

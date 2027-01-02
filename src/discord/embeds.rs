@@ -66,7 +66,7 @@ pub fn action_embed(action: &Action, target_avatar: &str) -> CreateEmbed {
         .title(title(format!(
             "{} {} Issued",
             action_emoji(action.kind),
-            action.kind.db_name()
+            action.kind.database_name()
         )))
         .colour(action_colour(action.kind))
         .timestamp(action.created_at)
@@ -117,7 +117,11 @@ pub fn appeal_decision_dm(
         .timestamp(now)
         .field(
             "Action Type",
-            format!("{} {}", action_emoji(action.kind), action.kind.db_name()),
+            format!(
+                "{} {}",
+                action_emoji(action.kind),
+                action.kind.database_name()
+            ),
             true,
         )
         .field(
@@ -153,7 +157,7 @@ pub fn appeal_resolved(
         .timestamp(appeal.submitted_at)
         .field("Appellant", mention(appeal.user_id), true)
         .field("Moderator", mention(action.moderator_id), true)
-        .field("Action Type", action.kind.db_name(), true)
+        .field("Action Type", action.kind.database_name(), true)
         .field(
             "Original Reason",
             reason_value(&action.reason, NO_REASON),
@@ -179,7 +183,7 @@ pub fn rollback(
     let embed = CreateEmbed::new()
         .title(title(format!(
             "↩️ Action Reversed — {}",
-            action.kind.db_name()
+            action.kind.database_name()
         )))
         .colour(GREEN)
         .timestamp(now)
@@ -233,13 +237,13 @@ fn appeal_embed(appeal: &Appeal, appellant_avatar: &str) -> CreateEmbed {
         .title(title(format!(
             "{} Appeal — {}",
             action_emoji(action.kind),
-            action.kind.db_name()
+            action.kind.database_name()
         )))
         .colour(CYAN)
         .timestamp(appeal.submitted_at)
         .field("Appellant", mention(appeal.user_id), true)
         .field("Moderator", mention(action.moderator_id), true)
-        .field("Action Type", action.kind.db_name(), true)
+        .field("Action Type", action.kind.database_name(), true)
         .field(
             "Original Reason",
             reason_value(&action.reason, NO_REASON),

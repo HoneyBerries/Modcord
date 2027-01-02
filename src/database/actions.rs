@@ -10,7 +10,7 @@ use sqlx::query::Query;
 use sqlx::{PgConnection, Row};
 use uuid::Uuid;
 
-use super::{Db, optional_id};
+use super::{Database, optional_id};
 use crate::model::{Action, ActionType, MessageDeletion};
 
 macro_rules! select_actions {
@@ -24,7 +24,7 @@ macro_rules! select_actions {
     };
 }
 
-impl Db {
+impl Database {
     /// Fails with [`Gone`](super::Gone) if the server has no stored data.
     pub async fn record_action(&self, action: &Action) -> Result<()> {
         let (channels, messages): (Vec<i64>, Vec<i64>) = action
@@ -49,7 +49,7 @@ impl Db {
             .bind(i64::from(action.guild_id))
             .bind(i64::from(action.user_id))
             .bind(i64::from(action.moderator_id))
-            .bind(action.kind.db_name())
+            .bind(action.kind.database_name())
             .bind(&action.reason)
             .bind(action.timeout_secs)
             .bind(action.ban_secs)
@@ -121,7 +121,7 @@ impl Db {
         .await
     }
 
-    /// Like [`Db::recent_actions`], for one user and from `since` onwards.
+    /// Like [`Database::recent_actions`], for one user and from `since` onwards.
     pub async fn recent_actions_for_member(
         &self,
         guild: GuildId,

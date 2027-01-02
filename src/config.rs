@@ -29,6 +29,8 @@ const DEFAULT_QUEUE_SIZE: i64 = 1000;
 const DEFAULT_DISCORD_TIMEOUT_SECS: i64 = 30;
 const DEFAULT_ACTION_RETENTION_DAYS: i64 = 365;
 const DEFAULT_APPEAL_TEXT_RETENTION_DAYS: i64 = 90;
+const DEFAULT_MAX_IMAGES: i64 = 16;
+const DEFAULT_MAX_VIDEOS: i64 = 32;
 
 /// Writes the default files where they are missing. Existing files are never touched.
 pub fn create_missing_files(base: &Path) -> Result<()> {
@@ -184,7 +186,7 @@ fn parse_env_value(value: &str) -> Result<&str, &'static str> {
 pub struct Secrets {
     pub discord_token: String,
     pub openai_api_key: String,
-    pub db_password: String,
+    pub database_password: String,
 }
 
 impl Secrets {
@@ -197,7 +199,7 @@ impl Secrets {
         Ok(Self {
             discord_token: require("DISCORD_BOT_TOKEN")?,
             openai_api_key: require("OPENAI_API_KEY")?,
-            db_password: require("POSTGRES_DB_PASSWORD")?,
+            database_password: require("POSTGRES_DB_PASSWORD")?,
         })
     }
 }
@@ -270,6 +272,9 @@ pub struct AiConfig {
     pub request_timeout: Duration,
     /// `None` leaves the field out of requests.
     pub reasoning_effort: Option<String>,
+    /// The most images, and videos, one request carries.
+    pub max_images: usize,
+    pub max_videos: usize,
 }
 
 impl Config {
@@ -325,7 +330,7 @@ impl Config {
         .collect();
         ensure!(blank.is_empty(), "fill in {}", blank.join(", "));
 
-        crate::db::validate_url(&database.url).context("database.url")?;
+        crate::database::validate_url(&database.url).context("database.url")?;
 
         let base_url = ai_settings.base_url.trim().trim_end_matches('/').to_owned();
         ensure!(
@@ -401,6 +406,16 @@ impl Config {
                     .reasoning_effort
                     .map(|effort| effort.trim().to_owned())
                     .filter(|effort| !effort.is_empty()),
+                max_images: media_limit(
+                    "ai_settings.max_images",
+                    ai_settings.max_images,
+                    DEFAULT_MAX_IMAGES,
+                )?,
+                max_videos: media_limit(
+                    "ai_settings.max_videos",
+                    ai_settings.max_videos,
+                    DEFAULT_MAX_VIDEOS,
+                )?,
             },
             generic_server_rules: texts.server_rules,
             generic_channel_guidelines: texts.channel_guidelines,
@@ -419,6 +434,12 @@ fn whole_seconds(name: &str, value: i64) -> Result<Duration> {
 fn seconds(name: &str, value: f64) -> Result<Duration> {
     Duration::try_from_secs_f64(value)
         .with_context(|| format!("{name} is not a valid number of seconds (got {value})"))
+}
+
+/// A missing value means the default; 0 means none.
+fn media_limit(name: &str, value: Option<i64>, default: i64) -> Result<usize> {
+    usize::try_from(value.unwrap_or(default))
+        .with_context(|| format!("{name} must not be negative"))
 }
 
 /// Missing and non-positive values mean the default, never "delete immediately".
@@ -470,6 +491,8 @@ struct RawAi {
     model_name: String,
     api_request_timeout: i64,
     reasoning_effort: Option<String>,
+    max_images: Option<i64>,
+    max_videos: Option<i64>,
 }
 
 #[cfg(test)]
@@ -562,6 +585,7 @@ mod tests {
         assert_eq!(config.retention.appeal_text_days, 90);
         assert_eq!(config.ai.request_timeout, Duration::from_secs(300));
         assert_eq!(config.ai.reasoning_effort, None);
+        assert_eq!((config.ai.max_images, config.ai.max_videos), (16, 32));
         assert!(config.generic_server_rules.contains("Be respectful"));
         assert_eq!(config.generic_channel_guidelines, "No specific guidelines.");
         assert!(config.system_prompt.contains("<|SERVER_RULES_INJECT|>"));
@@ -674,6 +698,8 @@ mod tests {
             ),
             ("history_context_max_age", "history_context_max_age: -0.5"),
             ("past_actions_lookback", "past_actions_lookback: 0"),
+            ("max_images", "max_images: -1"),
+            ("max_videos", "max_videos: -1"),
         ] {
             let error = error_for(key, replacement);
             assert!(error.contains(key), "{replacement}: {error}");
@@ -729,6 +755,21 @@ mod tests {
     }
 
     #[test]
+    fn media_limits_are_optional_and_zero_means_none() {
+        let limits = |images: &str, videos: &str| {
+            let yaml = with_line("max_images", images);
+            let yaml = yaml.replace("max_videos: 32", videos);
+            let ai = parse(&yaml).unwrap().ai;
+            (ai.max_images, ai.max_videos)
+        };
+        // An existing install has neither key.
+        assert_eq!(limits("", ""), (16, 32));
+        assert_eq!(limits("max_images:", "max_videos:"), (16, 32));
+        assert_eq!(limits("max_images: 0", "max_videos: 0"), (0, 0));
+        assert_eq!(limits("max_images: 1", "max_videos: 5"), (1, 5));
+    }
+
+    #[test]
     fn retention_never_falls_below_the_default_by_accident() {
         for replacement in ["actions_days: 0", "actions_days: -5", "actions_days:"] {
             let config = parse(&with_line("actions_days", replacement)).unwrap();
@@ -756,14 +797,14 @@ mod tests {
         assert_eq!(env.get("E"), None);
         assert_eq!(env.get("F"), None);
 
-        let db = self::env(
+        let database = self::env(
             &[
                 ("DB_URL", "postgresql://file/db"),
                 ("DB_USERNAME", "someone"),
             ],
             &[("DB_URL", "postgresql://process/db")],
         );
-        let config = Config::parse(&filled(), texts(), &db).unwrap();
+        let config = Config::parse(&filled(), texts(), &database).unwrap();
         assert_eq!(config.database.url, "postgresql://process/db");
         assert_eq!(config.database.username, "someone");
     }
@@ -845,7 +886,7 @@ mod tests {
         let secrets = Secrets::from_env(&env(&all, &[])).unwrap();
         assert_eq!(secrets.discord_token, "token-1");
         assert_eq!(secrets.openai_api_key, "key-2");
-        assert_eq!(secrets.db_password, "password-3");
+        assert_eq!(secrets.database_password, "password-3");
         assert_eq!(format!("{secrets:?}"), "Secrets { <redacted> }");
 
         for (missing, _) in all {

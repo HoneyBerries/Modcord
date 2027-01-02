@@ -4,7 +4,7 @@ pub mod ai;
 pub mod app;
 pub mod commands;
 pub mod config;
-pub mod db;
+pub mod database;
 pub mod discord;
 pub mod logging;
 pub mod model;

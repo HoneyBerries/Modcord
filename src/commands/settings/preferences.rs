@@ -634,8 +634,8 @@ fn toggle_button(toggle: Toggle, preferences: &GuildPreferences) -> CreateButton
             success_if(on),
         ),
         Toggle::Action(kind) => (
-            format!("{ACTION_BUTTON_PREFIX}{}", kind.db_name()),
-            kind.db_name().to_owned(),
+            format!("{ACTION_BUTTON_PREFIX}{}", kind.database_name()),
+            kind.database_name().to_owned(),
             success_if(on),
         ),
     };

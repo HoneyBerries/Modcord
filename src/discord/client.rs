@@ -350,7 +350,7 @@ async fn teardown(app: &App) {
     {
         warn!("background work did not finish within {TEARDOWN_WAIT:?}");
     }
-    app.db.close().await;
+    app.database.close().await;
 }
 
 #[cfg(test)]

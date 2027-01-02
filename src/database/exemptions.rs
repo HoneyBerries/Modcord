@@ -3,10 +3,10 @@
 use anyhow::Result;
 use serenity::model::id::{ChannelId, GuildId, RoleId, UserId};
 
-use super::{Db, optional_id};
+use super::{Database, optional_id};
 use crate::model::{Exempt, Exemptions};
 
-impl Db {
+impl Database {
     pub async fn exemptions(&self, guild: GuildId) -> Result<Exemptions> {
         self.run("load exemptions", async |connection| {
             let rows = sqlx::query(

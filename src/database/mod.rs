@@ -50,13 +50,13 @@ const PING_TIMEOUT: Duration = Duration::from_secs(2);
 #[error("the server or record this belongs to is no longer stored")]
 pub struct Gone;
 
-pub struct Db {
+pub struct Database {
     pool: PgPool,
     waiting: AtomicUsize,
     query_timeout: Duration,
 }
 
-impl Db {
+impl Database {
     /// Opens the pool and brings the schema up to date, taking over a database that the previous
     /// Liquibase-based bot managed if that is what it finds.
     pub async fn connect(config: &DatabaseConfig, password: &str) -> Result<Self> {
@@ -236,8 +236,8 @@ mod tests {
             url: format!("postgresql://{address}"),
             username: "postgres".into(),
         };
-        let mut db = Db::connect(&config, "postgres").await?;
-        db.query_timeout = Duration::from_millis(300);
+        let mut database = Database::connect(&config, "postgres").await?;
+        database.query_timeout = Duration::from_millis(300);
         let guild = GuildId::new(1);
 
         let mut blocker =
@@ -249,7 +249,7 @@ mod tests {
 
         // More attempts than the pool has connections: each must be discarded, not held.
         for _ in 0..12 {
-            let error = db.guild_rules(guild).await.unwrap_err();
+            let error = database.guild_rules(guild).await.unwrap_err();
             assert!(
                 format!("{error:#}").contains("no answer within"),
                 "{error:#}"
@@ -258,15 +258,15 @@ mod tests {
         // The same holds when the caller gives up before the database does.
         for _ in 0..12 {
             let abandoned =
-                tokio::time::timeout(Duration::from_millis(50), db.guild_rules(guild)).await;
+                tokio::time::timeout(Duration::from_millis(50), database.guild_rules(guild)).await;
             assert!(abandoned.is_err());
         }
         // Unrelated queries still get a connection while the lock is held.
-        assert_eq!(db.preferences(guild).await?, None);
+        assert_eq!(database.preferences(guild).await?, None);
 
         lock.rollback().await?;
-        assert_eq!(db.guild_rules(guild).await?, None);
-        assert!(db.pool_stats().total <= MAX_CONNECTIONS);
+        assert_eq!(database.guild_rules(guild).await?, None);
+        assert!(database.pool_stats().total <= MAX_CONNECTIONS);
         Ok(())
     }
 }

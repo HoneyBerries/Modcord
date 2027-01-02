@@ -7,7 +7,7 @@ use anyhow::{Result, anyhow, bail};
 use modcord::ai::Llm;
 use modcord::app::App;
 use modcord::config::{self, Config, Env, Secrets};
-use modcord::db::Db;
+use modcord::database::Database;
 use modcord::discord::client;
 use modcord::logging;
 use serenity::http::HttpBuilder;
@@ -50,9 +50,9 @@ async fn start(base: &Path, env: &Env, run_test: bool) -> Result<()> {
     );
 
     let llm = Llm::new(&config.ai, &secrets.openai_api_key)?;
-    let db = Db::connect(&config.database, &secrets.db_password).await?;
+    let database = Database::connect(&config.database, &secrets.database_password).await?;
     info!("Database ready");
-    let app = Arc::new(App::new(config, db, llm, run_test));
+    let app = Arc::new(App::new(config, database, llm, run_test));
     let http = HttpBuilder::new(&secrets.discord_token).build();
 
     tokio::spawn(stop_on_signal(app.shutdown.clone()));
