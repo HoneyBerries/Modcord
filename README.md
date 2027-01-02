@@ -32,7 +32,6 @@ missing. Existing files are never overwritten. On a new install the bot then sto
 - `config/system_prompt.md`: the instructions given to the model. It must keep the
   `<|ALLOWED_ACTIONS_INJECT|>` and `<|SERVER_RULES_INJECT|>` placeholders.
 - `config/server_rules.md`: the rules used for a server that has none of its own.
-- `config/channel_guidelines.md`: the guidelines used for a channel that has none of its own.
 - `.env.example`: a template for `.env`.
 
 The model is sent the images, videos and GIFs of messages, up to `ai_settings.max_images`
@@ -44,8 +43,12 @@ does not lose the batch. After a timeout, including a 408 or 504 from the provid
 to none. A rejected key (401) and a rate limit (429) are not retried.
 
 Restart the bot after editing any of these. An older `app_config.yml` that still has
-`generic_server_rules` or `generic_channel_guidelines` has them copied into the two new files the
-first time; after that the keys are ignored.
+`generic_server_rules` has it copied into `config/server_rules.md` the first time; after that the key
+is ignored.
+
+A channel's guidelines are its topic. For a channel without one, the model is told "No specific
+guidelines.". The `generic_channel_guidelines` key and `config/channel_guidelines.md` of older
+installs are ignored.
 
 Secrets and overrides come from `.env` or from the environment. A variable already set in the
 environment wins over `.env`, and a blank value counts as unset.

@@ -1,6 +1,6 @@
 # ModCord settings. Before the first start, fill in the four values marked REQUIRED.
-# Secrets go in .env, not here. The default server rules, channel guidelines and system prompt
-# are in server_rules.md, channel_guidelines.md and system_prompt.md next to this file.
+# Secrets go in .env, not here. The default server rules and system prompt are in
+# server_rules.md and system_prompt.md next to this file.
 
 # 0. DATABASE SETTINGS
 # ========================================

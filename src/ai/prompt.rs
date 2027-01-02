@@ -6,7 +6,10 @@ use crate::model::GuildPreferences;
 const ACTIONS_PLACEHOLDER: &str = "<|ALLOWED_ACTIONS_INJECT|>";
 const RULES_PLACEHOLDER: &str = "<|SERVER_RULES_INJECT|>";
 
-/// A server's own rules or channel guidelines, or the generic text if it has none.
+/// What the model is told about a channel that has no guidelines of its own.
+pub const NO_CHANNEL_GUIDELINES: &str = "No specific guidelines.";
+
+/// A server's own rules or channel guidelines, or the fallback text if it has none.
 pub fn text_or<'a>(stored: Option<&'a str>, generic: &'a str) -> &'a str {
     stored
         .filter(|text| !text.trim().is_empty())
