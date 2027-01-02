@@ -17,7 +17,8 @@ use crate::ai::{ChatMessage, Media, MediaKind, RepliedTo, Reply};
 const REPLY_PREVIEW_CHARS: usize = 200;
 /// Not TIFF or SVG: providers refuse them, and with them the whole request.
 const IMAGE_EXTENSIONS: [&str; 5] = ["jpg", "jpeg", "png", "webp", "apng"];
-const VIDEO_EXTENSIONS: [&str; 5] = ["gif", "mp4", "mov", "webm", "m4v"];
+const VIDEO_EXTENSIONS: [&str; 7] = ["gif", "mp4", "mov", "webm", "m4v", "avi", "mkv"];
+const UNPLAYED_EXTENSIONS: [&str; 2] = ["avi", "mkv"];
 
 static MARKUP: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
@@ -285,14 +286,16 @@ fn flatten(embeds: &[Embed]) -> String {
 }
 
 fn upload_kind(attachment: &Attachment) -> Option<MediaKind> {
-    // Discord only reports dimensions for files it could read as media.
-    attachment.width?;
     let (_, extension) = attachment.filename.rsplit_once('.')?;
     let is_one_of = |known: &[&str]| {
         known
             .iter()
             .any(|known| known.eq_ignore_ascii_case(extension))
     };
+    // Discord only reports dimensions for files it could read as media, and it does not play these.
+    if attachment.width.is_none() && !is_one_of(&UNPLAYED_EXTENSIONS) {
+        return None;
+    }
     if is_one_of(&VIDEO_EXTENSIONS) {
         Some(MediaKind::Video)
     } else {
@@ -568,6 +571,17 @@ mod tests {
     fn gifs_mov_webm_and_m4v_are_videos() {
         for filename in ["a.gif", "a.mp4", "a.mov", "a.webm", "a.m4v"] {
             assert_eq!(kind_of(filename, Some(10)), Some(MediaKind::Video));
+        }
+    }
+
+    #[test]
+    fn avi_and_mkv_are_videos_even_without_dimensions() {
+        for filename in ["a.avi", "a.MKV"] {
+            assert_eq!(
+                kind_of(filename, None),
+                Some(MediaKind::Video),
+                "{filename}"
+            );
         }
     }
 
