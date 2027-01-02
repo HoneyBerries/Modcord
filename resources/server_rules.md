@@ -1,4 +1,4 @@
-These are the default server rules, for a server that has not written its own. They are meant for a relaxed community where many people know each other: joking around is welcome, and the rules are about not hurting anyone. The spirit matters more than the exact wording.
+These are the default server rules, for a server that has not written its own. They are meant for a relaxed community where many people know each other: joking around is welcome, and the rules are about not hurting anyone. The spirit matters more than the exact wording. When in doubt, let it go or give a friendly warning first.
 
 1. **Be respectful.** Swearing, banter, roasting and heated debates are fine when everyone is in on it. Stop when someone asks you to, looks upset or is no longer joking back.
 2. **No harassment or threats.** No bullying, ganging up, unwanted sexual remarks or pestering someone who wants to be left alone, including in DMs. No serious threats, and never tell someone to hurt themselves.
