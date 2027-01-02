@@ -58,8 +58,6 @@ pub struct Media {
     pub id: String,
     pub url: String,
     pub kind: MediaKind,
-    /// In bytes. Discord gives none for a linked GIF.
-    pub size: Option<u32>,
 }
 
 /// How a file is sent to the model. A GIF counts as a video, which is the only way it is accepted.
@@ -469,7 +467,6 @@ mod tests {
             id: id.into(),
             url: format!("https://cdn.example/{id}"),
             kind,
-            size: None,
         }
     }
 
@@ -489,7 +486,6 @@ mod tests {
                 id: number.to_string(),
                 url: format!("https://cdn.example/{number}"),
                 kind,
-                size: None,
             })
             .collect();
         batch

@@ -112,7 +112,6 @@ async fn the_configured_model_takes_a_linked_gif() -> Result<()> {
         id: format!("{}-1", batch.messages[0].id),
         url: "https://media.giphy.com/media/3o7aD2saalBwwftBIY/giphy.gif".into(),
         kind: MediaKind::Video,
-        size: None,
     }];
 
     if let Err(error) = ai::decide(&llm, &instructions, &batch, &preferences, BOT).await {

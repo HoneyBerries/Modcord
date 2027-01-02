@@ -36,10 +36,10 @@ missing. Existing files are never overwritten. On a new install the bot then sto
 - `.env.example`: a template for `.env`.
 
 The model is sent the images, videos and GIFs of messages, up to `ai_settings.max_images`
-(default 16) and `ai_settings.max_videos` (default 4) per request; 0 sends none. Set `max_videos`
+(default 16) and `ai_settings.max_videos` (default 32) per request; 0 sends none. Set `max_videos`
 to 0 for a model that takes no video, and lower `max_images` to your provider's limit. New messages
 come before history, with the places shared between authors. Videos are taken from new messages
-only, and uploads over 50 MiB are not sent as video. If a request with media fails, the bot asks
+only. If a request with media fails, the bot asks
 again with the media of new messages only, then their images only, then none, so that one bad file
 does not lose the batch. After a timeout, including a 408 or 504 from the provider, it goes straight
 to none. A rejected key (401) and a rate limit (429) are not retried.

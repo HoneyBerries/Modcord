@@ -93,4 +93,4 @@ ai_settings:
 
   # Most videos and GIFs sent with one request, from new messages only. Set it to 0 for a model
   # that takes no video.
-  max_videos: 4
+  max_videos: 32

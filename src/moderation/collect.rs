@@ -324,7 +324,6 @@ mod tests {
             id: "101-1".into(),
             url: "https://media.example/101.mp4".into(),
             kind: MediaKind::Video,
-            size: None,
         }];
         assert_eq!(queued, [expected, message(102, 30, 10)]);
 

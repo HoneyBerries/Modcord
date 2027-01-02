@@ -160,7 +160,6 @@ fn uploads(message: &Message) -> impl Iterator<Item = Media> {
             id: attachment.id.to_string(),
             url: attachment.url.clone(),
             kind: upload_kind(attachment)?,
-            size: Some(attachment.size),
         })
     })
 }
@@ -189,7 +188,6 @@ fn add_gif(media: &mut Vec<Media>, message: MessageId, url: &str) {
         id,
         url: url.to_owned(),
         kind: MediaKind::Video,
-        size: None,
     });
 }
 
@@ -593,7 +591,6 @@ mod tests {
                 ("2", MediaKind::Video, "https://cdn.example/2/clip.mp4"),
             ]
         );
-        assert!(read.media.iter().all(|item| item.size == Some(1)));
     }
 
     fn embed(kind: &str, video: Option<&str>) -> Value {

@@ -30,7 +30,7 @@ const DEFAULT_DISCORD_TIMEOUT_SECS: i64 = 30;
 const DEFAULT_ACTION_RETENTION_DAYS: i64 = 365;
 const DEFAULT_APPEAL_TEXT_RETENTION_DAYS: i64 = 90;
 const DEFAULT_MAX_IMAGES: i64 = 16;
-const DEFAULT_MAX_VIDEOS: i64 = 4;
+const DEFAULT_MAX_VIDEOS: i64 = 32;
 
 /// Writes the default files where they are missing. Existing files are never touched.
 pub fn create_missing_files(base: &Path) -> Result<()> {
@@ -585,7 +585,7 @@ mod tests {
         assert_eq!(config.retention.appeal_text_days, 90);
         assert_eq!(config.ai.request_timeout, Duration::from_secs(300));
         assert_eq!(config.ai.reasoning_effort, None);
-        assert_eq!((config.ai.max_images, config.ai.max_videos), (16, 4));
+        assert_eq!((config.ai.max_images, config.ai.max_videos), (16, 32));
         assert!(config.generic_server_rules.contains("Be respectful"));
         assert_eq!(config.generic_channel_guidelines, "No specific guidelines.");
         assert!(config.system_prompt.contains("<|SERVER_RULES_INJECT|>"));
@@ -758,13 +758,13 @@ mod tests {
     fn media_limits_are_optional_and_zero_means_none() {
         let limits = |images: &str, videos: &str| {
             let yaml = with_line("max_images", images);
-            let yaml = yaml.replace("max_videos: 4", videos);
+            let yaml = yaml.replace("max_videos: 32", videos);
             let ai = parse(&yaml).unwrap().ai;
             (ai.max_images, ai.max_videos)
         };
         // An existing install has neither key.
-        assert_eq!(limits("", ""), (16, 4));
-        assert_eq!(limits("max_images:", "max_videos:"), (16, 4));
+        assert_eq!(limits("", ""), (16, 32));
+        assert_eq!(limits("max_images:", "max_videos:"), (16, 32));
         assert_eq!(limits("max_images: 0", "max_videos: 0"), (0, 0));
         assert_eq!(limits("max_images: 1", "max_videos: 5"), (1, 5));
     }
