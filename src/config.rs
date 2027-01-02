@@ -359,8 +359,10 @@ impl Config {
                         );
                         Ok(duration)
                     })?,
-                history_context_messages: usize::try_from(moderation.num_history_context_messages)
-                    .context("moderation.num_history_context_messages must not be negative")?,
+                history_context_messages: non_negative(
+                    "moderation.num_history_context_messages",
+                    moderation.num_history_context_messages,
+                )?,
                 history_context_max_age: seconds(
                     "moderation.history_context_max_age",
                     moderation.history_context_max_age,
@@ -406,15 +408,13 @@ impl Config {
                     .reasoning_effort
                     .map(|effort| effort.trim().to_owned())
                     .filter(|effort| !effort.is_empty()),
-                max_images: media_limit(
+                max_images: non_negative(
                     "ai_settings.max_images",
-                    ai_settings.max_images,
-                    DEFAULT_MAX_IMAGES,
+                    ai_settings.max_images.unwrap_or(DEFAULT_MAX_IMAGES),
                 )?,
-                max_videos: media_limit(
+                max_videos: non_negative(
                     "ai_settings.max_videos",
-                    ai_settings.max_videos,
-                    DEFAULT_MAX_VIDEOS,
+                    ai_settings.max_videos.unwrap_or(DEFAULT_MAX_VIDEOS),
                 )?,
             },
             generic_server_rules: texts.server_rules,
@@ -436,10 +436,8 @@ fn seconds(name: &str, value: f64) -> Result<Duration> {
         .with_context(|| format!("{name} is not a valid number of seconds (got {value})"))
 }
 
-/// A missing value means the default; 0 means none.
-fn media_limit(name: &str, value: Option<i64>, default: i64) -> Result<usize> {
-    usize::try_from(value.unwrap_or(default))
-        .with_context(|| format!("{name} must not be negative"))
+fn non_negative(name: &str, value: i64) -> Result<usize> {
+    usize::try_from(value).with_context(|| format!("{name} must not be negative"))
 }
 
 /// Missing and non-positive values mean the default, never "delete immediately".

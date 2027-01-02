@@ -132,10 +132,8 @@ pub fn chat_message(message: &Message, names: &impl Names) -> ChatMessage {
 
 /// The message's uploads, then its linked GIFs.
 fn media(message: &Message) -> Vec<Media> {
-    let mut media = uploads(message).collect();
-    for url in gif_urls(message) {
-        add_gif(&mut media, message.id, url);
-    }
+    let mut media = Vec::new();
+    add_missing_media(&mut media, message);
     media
 }
 
@@ -176,16 +174,15 @@ fn gif_urls(message: &Message) -> impl Iterator<Item = &str> {
         .filter(|url| url.starts_with("https://"))
 }
 
-/// Gives the GIF the first number that no other item of the message has.
+/// GIFs of a message are numbered in the order they are added, and none is ever removed.
 fn add_gif(media: &mut Vec<Media>, message: MessageId, url: &str) {
-    let mut number = 1;
-    let mut id = format!("{message}-{number}");
-    while media.iter().any(|known| known.id == id) {
-        number += 1;
-        id = format!("{message}-{number}");
-    }
+    let prefix = format!("{message}-");
+    let number = 1 + media
+        .iter()
+        .filter(|known| known.id.starts_with(&prefix))
+        .count();
     media.push(Media {
-        id,
+        id: format!("{prefix}{number}"),
         url: url.to_owned(),
         kind: MediaKind::Video,
     });

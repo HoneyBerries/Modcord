@@ -133,7 +133,7 @@ impl Llm {
         &self,
         instructions: &str,
         content: Vec<Part>,
-        schema: Value,
+        schema: &Value,
     ) -> Result<String> {
         let reply = self.request(instructions, content, schema).await;
         let mut outcomes = self.outcomes();
@@ -148,7 +148,7 @@ impl Llm {
         &self,
         instructions: &str,
         content: Vec<Part>,
-        schema: Value,
+        schema: &Value,
     ) -> Result<String> {
         let mut body = json!({
             "model": self.model,
@@ -266,6 +266,7 @@ mod tests {
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     use super::*;
+    use crate::ai::fixtures::ai_config;
 
     async fn provider(response: ResponseTemplate) -> MockServer {
         let server = MockServer::start().await;
@@ -285,10 +286,8 @@ mod tests {
         AiConfig {
             base_url: format!("{}/v1", server.uri()),
             model_name: "some/model".into(),
-            request_timeout: Duration::from_secs(5),
             reasoning_effort: Some("xhigh-provider-only".into()),
-            max_images: 16,
-            max_videos: 4,
+            ..ai_config(server)
         }
     }
 
@@ -301,7 +300,7 @@ mod tests {
     }
 
     async fn generate(llm: &Llm) -> Result<String> {
-        llm.generate("be fair", content(), schema()).await
+        llm.generate("be fair", content(), &schema()).await
     }
 
     fn choice(message: Value, finish_reason: &str) -> Value {

@@ -15,7 +15,7 @@ use modcord::ai::{
     self, Batch, BatchChannel, BatchUser, ChatMessage, Llm, Media, MediaKind, prompt,
 };
 use modcord::config::{self, Config, Env};
-use modcord::model::{ActionType, GuildPreferences, MessageDeletion};
+use modcord::model::{Action, ActionType, GuildPreferences, MessageDeletion};
 use serenity::model::id::{ChannelId, GuildId, MessageId, UserId};
 
 const GUILD: GuildId = GuildId::new(1_100_000_000_000_000_001);
@@ -40,22 +40,10 @@ async fn the_configured_model_follows_the_test_action_overrides() -> Result<()> 
         .with_test_writer()
         .init();
 
-    let config = bundled_config("actions")?;
-    println!("Asking {} at {}", config.ai.model_name, config.ai.base_url);
-    let llm = Llm::new(&config.ai, &key)?;
-    let preferences = GuildPreferences::new(GUILD);
-    let instructions = prompt::system_prompt(
-        &config.system_prompt,
-        &config.generic_server_rules,
-        &preferences,
-    );
+    let (config, llm) = live_model("actions", &key)?;
     let batch = batch(&config.generic_channel_guidelines);
 
-    let actions = match ai::decide(&llm, &instructions, &batch, &preferences, BOT).await {
-        Ok(actions) => actions,
-        // A provider's error body could quote the key back.
-        Err(error) => panic!("{}", format!("{error:#}").replace(&key, "<redacted>")),
-    };
+    let actions = decide(&config, &llm, &batch, &key).await;
     println!("{actions:#?}");
 
     let action = |user: UserId| {
@@ -98,15 +86,7 @@ async fn the_configured_model_takes_a_linked_gif() -> Result<()> {
         println!("Skipped: also set MODCORD_LIVE_LLM_VIDEO=1 and name a model that takes video");
         return Ok(());
     };
-    let config = bundled_config("gif")?;
-    println!("Asking {} at {}", config.ai.model_name, config.ai.base_url);
-    let llm = Llm::new(&config.ai, &key)?;
-    let preferences = GuildPreferences::new(GUILD);
-    let instructions = prompt::system_prompt(
-        &config.system_prompt,
-        &config.generic_server_rules,
-        &preferences,
-    );
+    let (config, llm) = live_model("gif", &key)?;
     let mut batch = batch(&config.generic_channel_guidelines);
     batch.messages[0].media = vec![Media {
         id: format!("{}-1", batch.messages[0].id),
@@ -114,9 +94,7 @@ async fn the_configured_model_takes_a_linked_gif() -> Result<()> {
         kind: MediaKind::Video,
     }];
 
-    if let Err(error) = ai::decide(&llm, &instructions, &batch, &preferences, BOT).await {
-        panic!("{}", format!("{error:#}").replace(&key, "<redacted>"));
-    }
+    decide(&config, &llm, &batch, &key).await;
     // A fallback also ends in success, but only after a failed request.
     // One caused by a reply that cannot be parsed is not caught: that request itself succeeded.
     assert!(
@@ -124,6 +102,28 @@ async fn the_configured_model_takes_a_linked_gif() -> Result<()> {
         "the request with the GIF failed, and the answer came from one without it"
     );
     Ok(())
+}
+
+fn live_model(test: &str, key: &str) -> Result<(Config, Llm)> {
+    let config = bundled_config(test)?;
+    println!("Asking {} at {}", config.ai.model_name, config.ai.base_url);
+    let llm = Llm::new(&config.ai, key)?;
+    Ok((config, llm))
+}
+
+/// Asks about `batch` as a server with the default preferences would.
+async fn decide(config: &Config, llm: &Llm, batch: &Batch, key: &str) -> Vec<Action> {
+    let preferences = GuildPreferences::new(GUILD);
+    let instructions = prompt::system_prompt(
+        &config.system_prompt,
+        &config.generic_server_rules,
+        &preferences,
+    );
+    match ai::decide(llm, &instructions, batch, &preferences, BOT).await {
+        Ok(actions) => actions,
+        // A provider's error body could quote the key back.
+        Err(error) => panic!("{}", format!("{error:#}").replace(key, "<redacted>")),
+    }
 }
 
 /// The settings a fresh install starts with, plus the ones it has to fill in. The tests run at the
